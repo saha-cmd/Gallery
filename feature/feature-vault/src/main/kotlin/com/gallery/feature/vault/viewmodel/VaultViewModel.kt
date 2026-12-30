@@ -1,21 +1,26 @@
 package com.gallery.feature.vault.viewmodel
 
 import android.app.Application
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.gallery.core.domain.model.Album
 import com.gallery.core.domain.model.DuplicateAnalysisResult
 import com.gallery.core.domain.model.DuplicateCandidate
 import com.gallery.core.domain.model.DuplicateGroup
 import com.gallery.core.domain.model.DuplicateGroupType
 import com.gallery.core.domain.model.VaultItem
+import com.gallery.core.domain.model.VaultRestoreDestination
 import com.gallery.core.ui.components.GridScrollPosition
 import com.gallery.core.domain.repository.VaultRepository
 import com.gallery.core.domain.usecase.AnalyzeDuplicatesUseCase
+import com.gallery.core.domain.usecase.GetAlbumsUseCase
 import com.gallery.core.domain.usecase.GetDefaultGridColumnsUseCase
 import com.gallery.core.domain.usecase.GetVaultItemsUseCase
 import com.gallery.core.domain.usecase.RestoreFromVaultUseCase
@@ -28,6 +33,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
@@ -73,7 +80,16 @@ data class VaultUiState(
     val decryptedFiles: Map<String, File> = emptyMap(),
     val isPreparingViewer: Boolean = false,
     val isLocked: Boolean = false,
-    val selectedItemIds: Set<String> = emptySet()
+    val selectedItemIds: Set<String> = emptySet(),
+    val pendingRestoreItems: List<VaultItem> = emptyList(),
+    val showRestoreToAlbumDialog: Boolean = false,
+    val isRestoring: Boolean = false,
+    val restoreProgressCurrent: Int = 0,
+    val restoreProgressTotal: Int = 0,
+    val restoreTargetAlbumName: String = "",
+    val pendingRestoreMoveIntentSender: IntentSender? = null,
+    val pendingRestoreMoveUris: List<Uri> = emptyList(),
+    val pendingRestoreMoveTargetRelPath: String? = null
 ) {
     val isSelectionMode: Boolean get() = selectedItemIds.isNotEmpty()
     val selectedItems: List<VaultItem> get() = items.filter { it.id in selectedItemIds }
@@ -91,6 +107,7 @@ data class PinState(
 class VaultViewModel @Inject constructor(
     application: Application,
     private val getVaultItemsUseCase: GetVaultItemsUseCase,
+    private val getAlbumsUseCase: GetAlbumsUseCase,
     private val restoreFromVaultUseCase: RestoreFromVaultUseCase,
     private val vaultRepository: VaultRepository,
     val biometricAuthManager: BiometricAuthManager,
@@ -114,6 +131,11 @@ class VaultViewModel @Inject constructor(
 
     private val _pinState = MutableStateFlow(PinState())
     val pinState: StateFlow<PinState> = _pinState.asStateFlow()
+
+    val galleryAlbums: StateFlow<List<Album>> = getAlbumsUseCase(filterEssential = false)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val restoreMutex = Mutex()
 
     val gridColumns: StateFlow<Int> = getDefaultGridColumnsUseCase()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 4)
@@ -624,29 +646,165 @@ class VaultViewModel @Inject constructor(
         purgeSecureTempFiles()
     }
 
-    fun restoreItemToGallery(item: VaultItem) {
+    fun requestRestoreItems(items: List<VaultItem>) {
+        if (items.isEmpty() || _vaultState.value.isRestoring) return
+        _vaultState.update {
+            it.copy(
+                pendingRestoreItems = items,
+                showRestoreToAlbumDialog = true
+            )
+        }
+    }
+
+    fun dismissRestoreDialog() {
+        _vaultState.update {
+            it.copy(
+                pendingRestoreItems = emptyList(),
+                showRestoreToAlbumDialog = false
+            )
+        }
+    }
+
+    fun confirmRestoreToAlbum(
+        targetAlbum: Album?,
+        newAlbumName: String?,
+        avoidDuplicates: Boolean = true
+    ) {
+        if (_vaultState.value.isRestoring) return
+        val itemsToRestore = _vaultState.value.pendingRestoreItems
+        if (itemsToRestore.isEmpty()) {
+            dismissRestoreDialog()
+            return
+        }
+
+        val destination: VaultRestoreDestination = when {
+            targetAlbum != null && targetAlbum.isCustom -> VaultRestoreDestination.ExistingCustomAlbum(targetAlbum)
+            targetAlbum != null -> VaultRestoreDestination.ExistingDeviceAlbum(targetAlbum)
+            !newAlbumName.isNullOrBlank() -> VaultRestoreDestination.NewAlbum(newAlbumName.trim())
+            else -> {
+                dismissRestoreDialog()
+                return
+            }
+        }
+
+        val albumDisplayName = when (destination) {
+            is VaultRestoreDestination.ExistingCustomAlbum -> destination.album.name
+            is VaultRestoreDestination.ExistingDeviceAlbum -> destination.album.name
+            is VaultRestoreDestination.NewAlbum -> destination.albumName
+        }
+
         viewModelScope.launch {
-            _vaultState.update { it.copy(isLoading = true) }
-            val result = restoreFromVaultUseCase(item)
-            result.onSuccess { uri ->
-                closeViewer()
+            restoreMutex.withLock {
+                if (_vaultState.value.isRestoring) return@withLock
                 _vaultState.update {
                     it.copy(
-                        isLoading = false,
-                        previewBytes = it.previewBytes - item.id,
-                        previewBitmaps = it.previewBitmaps - item.id,
-                        previewFiles = it.previewFiles - item.id,
-                        decryptedFiles = it.decryptedFiles - item.id,
-                        corruptedItemIds = it.corruptedItemIds - item.id,
-                        infoMessage = "${item.originalName} taken out of Secure Folder and restored to Gallery"
+                        showRestoreToAlbumDialog = false,
+                        pendingRestoreItems = emptyList(),
+                        isRestoring = true,
+                        restoreProgressCurrent = 0,
+                        restoreProgressTotal = itemsToRestore.size,
+                        restoreTargetAlbumName = albumDisplayName
                     )
                 }
-            }.onFailure { err ->
-                _vaultState.update {
-                    it.copy(
-                        isLoading = false,
-                        error = "Failed to restore: ${err.message}"
-                    )
+
+                try {
+                    val result = withContext(Dispatchers.IO) {
+                        restoreFromVaultUseCase.restoreBatch(
+                            vaultItems = itemsToRestore,
+                            destination = destination,
+                            avoidDuplicates = avoidDuplicates,
+                            onProgress = { current, total ->
+                                _vaultState.update { state ->
+                                    state.copy(
+                                        restoreProgressCurrent = current,
+                                        restoreProgressTotal = total
+                                    )
+                                }
+                            }
+                        )
+                    }
+
+                    val restoredOrDedupedIds = if (result.failedCount == 0) {
+                        itemsToRestore.map { it.id }.toSet()
+                    } else {
+                        emptySet()
+                    }
+                    val viewingRestored = _vaultState.value.activeViewingItem?.id in restoredOrDedupedIds ||
+                        (itemsToRestore.size == 1 && _vaultState.value.activeViewingItem?.id == itemsToRestore.first().id && result.failedCount == 0)
+                    if (viewingRestored) {
+                        closeViewer()
+                    }
+
+                    val summary = buildString {
+                        val totalSuccess = result.restoredCount + result.deduplicatedCount
+                        when {
+                            result.restoredCount > 0 && result.deduplicatedCount > 0 ->
+                                append("Moved ${result.restoredCount} new, matched ${result.deduplicatedCount} existing in '${result.targetAlbumName}' (no duplicates created)")
+                            result.deduplicatedCount > 0 && result.restoredCount == 0 ->
+                                append("Matched ${result.deduplicatedCount} existing item(s) in '${result.targetAlbumName}' (no duplicates created)")
+                            totalSuccess > 0 ->
+                                append("Moved $totalSuccess item(s) to '${result.targetAlbumName}'")
+                            else ->
+                                append("Failed to move items out of Secure Folder")
+                        }
+                        if (result.failedCount > 0 && totalSuccess > 0) {
+                            append(" (${result.failedCount} failed)")
+                        }
+                    }
+
+                    _vaultState.update { current ->
+                        current.copy(
+                            isRestoring = false,
+                            restoreProgressCurrent = 0,
+                            restoreProgressTotal = 0,
+                            restoreTargetAlbumName = "",
+                            selectedItemIds = emptySet(),
+                            previewBytes = current.previewBytes - restoredOrDedupedIds,
+                            previewBitmaps = current.previewBitmaps - restoredOrDedupedIds,
+                            previewFiles = current.previewFiles - restoredOrDedupedIds,
+                            decryptedFiles = current.decryptedFiles - restoredOrDedupedIds,
+                            corruptedItemIds = current.corruptedItemIds - restoredOrDedupedIds,
+                            pendingRestoreMoveIntentSender = result.permissionIntentSender,
+                            pendingRestoreMoveUris = result.matchedExistingUrisToMove,
+                            pendingRestoreMoveTargetRelPath = result.targetRelativePath,
+                            infoMessage = if (result.restoredCount + result.deduplicatedCount > 0) summary else null,
+                            error = if (result.restoredCount + result.deduplicatedCount == 0) summary else null
+                        )
+                    }
+                } catch (e: Exception) {
+                    _vaultState.update {
+                        it.copy(
+                            isRestoring = false,
+                            restoreProgressCurrent = 0,
+                            restoreProgressTotal = 0,
+                            restoreTargetAlbumName = "",
+                            error = "Failed to move items out of Secure Folder: ${e.message}"
+                        )
+                    }
+                } finally {
+                    purgeSecureTempFiles()
+                }
+            }
+        }
+    }
+
+    fun onRestoreMovePermissionResult(granted: Boolean) {
+        val uris = _vaultState.value.pendingRestoreMoveUris
+        val targetRelPath = _vaultState.value.pendingRestoreMoveTargetRelPath
+        _vaultState.update {
+            it.copy(
+                pendingRestoreMoveIntentSender = null,
+                pendingRestoreMoveUris = emptyList(),
+                pendingRestoreMoveTargetRelPath = null
+            )
+        }
+        if (granted && uris.isNotEmpty() && !targetRelPath.isNullOrBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val moved = vaultRepository.moveMatchedExistingUrisToRelativePath(uris, targetRelPath)
+                if (moved > 0) {
+                    _vaultState.update {
+                        it.copy(infoMessage = "Moved $moved existing item(s) into target album")
+                    }
                 }
             }
         }
@@ -712,38 +870,7 @@ class VaultViewModel @Inject constructor(
         }
     }
 
-    fun restoreSelectedItems() {
-        val targets = _vaultState.value.selectedItems
-        if (targets.isEmpty()) return
-        viewModelScope.launch {
-            _vaultState.update { it.copy(isLoading = true) }
-            var successCount = 0
-            val restoredIds = mutableSetOf<String>()
-            for (item in targets) {
-                val result = restoreFromVaultUseCase(item)
-                if (result.isSuccess) {
-                    successCount++
-                    restoredIds.add(item.id)
-                }
-            }
-            _vaultState.update { current ->
-                current.copy(
-                    isLoading = false,
-                    selectedItemIds = emptySet(),
-                    previewBytes = current.previewBytes - restoredIds,
-                    previewBitmaps = current.previewBitmaps - restoredIds,
-                    previewFiles = current.previewFiles - restoredIds,
-                    decryptedFiles = current.decryptedFiles - restoredIds,
-                    corruptedItemIds = current.corruptedItemIds - restoredIds,
-                    infoMessage = when {
-                        successCount == targets.size -> "$successCount item(s) taken out of Secure Folder and restored to Gallery"
-                        successCount > 0 -> "Restored $successCount of ${targets.size} item(s) to Gallery"
-                        else -> "Failed to restore selected items"
-                    }
-                )
-            }
-        }
-    }
+
 
     fun removeSelectedFromVault() {
         val targets = _vaultState.value.selectedItems

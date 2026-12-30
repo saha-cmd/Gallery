@@ -39,3 +39,24 @@ gallery_app_source_bundle.md
 # OS-specific files
 .DS_Store
 Thumbs.db
+
+# Extra Secrets, API Keys & OAuth Credentials (preventative)
+.env
+*.env
+client_secrets.json
+*client_secret*.json
+credentials.json
+google-services.json
+auth_state.json
+tokens/
+*.token
+
+# Extra Caches, Bundles, Outputs & Editor Files
+cache/
+*cache*.json
+project_source_bundle.md
+dist/
+node_modules/
+*.msi
+*.exe
+.vscode/

@@ -23,6 +23,7 @@ interface MediaRepository {
     fun isFavorite(mediaId: Long): Flow<Boolean>
     suspend fun toggleFavorite(mediaId: Long): Boolean
     suspend fun setFavorites(mediaIds: List<Long>, isFavorite: Boolean)
+    suspend fun syncFavoritesWithSystemNow(): Result<Int>
 
     // Custom Albums
     suspend fun createCustomAlbum(name: String, mediaIds: List<Long> = emptyList()): Long

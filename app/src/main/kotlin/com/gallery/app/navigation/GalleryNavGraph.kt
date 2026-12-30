@@ -15,6 +15,7 @@ import com.gallery.feature.gallery.ui.RecycleBinScreen
 import com.gallery.feature.gallery.ui.SettingsScreen
 import com.gallery.feature.vault.ui.VaultAuthScreen
 import com.gallery.feature.vault.ui.VaultScreen
+import com.gallery.feature.viewer.ui.ExternalMediaViewerScreen
 import com.gallery.feature.viewer.ui.MediaViewerScreen
 
 sealed class Screen(val route: String) {
@@ -24,6 +25,12 @@ sealed class Screen(val route: String) {
     }
     object Viewer : Screen("viewer/{mediaId}/{isVideo}?albumId={albumId}") {
         fun createRoute(id: Long, isVideo: Boolean, albumId: Long = -1L) = "viewer/$id/$isVideo?albumId=$albumId"
+    }
+    object ExternalViewer : Screen("external_viewer/{mediaUri}?isVideo={isVideo}&mimeType={mimeType}") {
+        fun createRoute(uri: String, isVideo: Boolean, mimeType: String?) =
+            "external_viewer/${java.net.URLEncoder.encode(uri, "UTF-8")}?isVideo=$isVideo&mimeType=${
+                java.net.URLEncoder.encode(mimeType.orEmpty(), "UTF-8")
+            }"
     }
     object VaultAuth : Screen("vault_auth")
     object Vault : Screen("vault")
@@ -36,10 +43,13 @@ sealed class Screen(val route: String) {
 }
 
 @Composable
-fun GalleryNavGraph(navController: NavHostController) {
+fun GalleryNavGraph(
+    navController: NavHostController,
+    startDestination: String = Screen.Gallery.route
+) {
     NavHost(
         navController = navController,
-        startDestination = Screen.Gallery.route,
+        startDestination = startDestination,
         enterTransition = { fadeIn(animationSpec = tween(280)) },
         exitTransition = { fadeOut(animationSpec = tween(250)) },
         popEnterTransition = { fadeIn(animationSpec = tween(250)) },
@@ -97,6 +107,40 @@ fun GalleryNavGraph(navController: NavHostController) {
                 onBack = { navController.popBackStack() },
                 onEdit = { uri, isVideo ->
                     navController.navigate(Screen.Editor.createRoute(uri, isVideo))
+                }
+            )
+        }
+
+        composable(
+            route = Screen.ExternalViewer.route,
+            arguments = listOf(
+                navArgument("mediaUri") { type = NavType.StringType },
+                navArgument("isVideo") {
+                    type = NavType.BoolType
+                    defaultValue = false
+                },
+                navArgument("mimeType") {
+                    type = NavType.StringType
+                    defaultValue = ""
+                }
+            )
+        ) { backStackEntry ->
+            val encodedUri = backStackEntry.arguments?.getString("mediaUri").orEmpty()
+            val encodedMime = backStackEntry.arguments?.getString("mimeType").orEmpty()
+            val uri = java.net.URLDecoder.decode(encodedUri, "UTF-8")
+            val mimeType = java.net.URLDecoder.decode(encodedMime, "UTF-8").ifBlank { null }
+            val isVideo = backStackEntry.arguments?.getBoolean("isVideo") ?: false
+            ExternalMediaViewerScreen(
+                uriString = uri,
+                isVideo = isVideo,
+                mimeType = mimeType,
+                onBack = {
+                    if (!navController.popBackStack()) {
+                        (navController.context as? android.app.Activity)?.finish()
+                    }
+                },
+                onEdit = { editUri, editIsVideo ->
+                    navController.navigate(Screen.Editor.createRoute(editUri, editIsVideo))
                 }
             )
         }

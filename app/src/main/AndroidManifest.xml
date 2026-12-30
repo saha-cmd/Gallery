@@ -23,6 +23,9 @@
     <!-- ── Camera (editor) ───────────────────────────── -->
     <uses-permission android:name="android.permission.CAMERA" />
 
+    <!-- ── Wallpaper ─────────────────────────────────── -->
+    <uses-permission android:name="android.permission.SET_WALLPAPER" />
+
     <!-- ── Network & App Updates ─────────────────────── -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -49,6 +52,43 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.APP_GALLERY" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- Dedicated exported media picker for ACTION_PICK (no duplicate ACTION_GET_CONTENT on API 19+) -->
+        <activity
+            android:name=".MediaPickerActivity"
+            android:exported="true"
+            android:launchMode="standard"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.Gallery"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.PICK" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.PICK" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="vnd.android.cursor.dir/image" />
+                <data android:mimeType="vnd.android.cursor.dir/video" />
+            </intent-filter>
         </activity>
 
         <!-- UCrop activity for image cropping -->
@@ -56,6 +96,18 @@
             android:name="com.yalantis.ucrop.UCropActivity"
             android:screenOrientation="portrait"
             android:theme="@style/Theme.AppCompat.Light.NoActionBar"/>
+
+        <!-- Custom DocumentsProvider exposing Favorites, Custom Albums, Album Groups & Device Folders -->
+        <provider
+            android:name="com.gallery.core.data.provider.GalleryDocumentsProvider"
+            android:authorities="${applicationId}.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
 
         <!-- FileProvider for secure APK installation handoff -->
         <provider

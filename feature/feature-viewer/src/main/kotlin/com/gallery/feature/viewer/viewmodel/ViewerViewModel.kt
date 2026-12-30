@@ -28,6 +28,8 @@ import com.gallery.core.domain.usecase.GetXdrDisplaySettingUseCase
 import com.gallery.core.domain.usecase.MoveMediaToAlbumUseCase
 import com.gallery.core.domain.usecase.MoveToRecycleBinUseCase
 import com.gallery.core.domain.usecase.ToggleFavoriteUseCase
+import com.gallery.core.ui.util.WallpaperHelper
+import com.gallery.core.ui.util.WallpaperTarget
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -61,7 +63,8 @@ data class ViewerUiState(
     val infoMessage: String? = null,
     val itemMovedToVault: Boolean = false,
     val itemDeleted: Boolean = false,
-    val itemMovedOut: Boolean = false
+    val itemMovedOut: Boolean = false,
+    val isSettingWallpaper: Boolean = false
 )
 
 @HiltViewModel
@@ -432,6 +435,38 @@ class ViewerViewModel @Inject constructor(
                     )
                 }
             }
+        }
+    }
+
+    fun showInfoMessage(message: String) {
+        _uiState.update { it.copy(infoMessage = message) }
+    }
+
+    fun setWallpaper(
+        item: MediaItem.Photo,
+        target: WallpaperTarget,
+        onComplete: () -> Unit = {}
+    ) {
+        if (_uiState.value.isSettingWallpaper) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSettingWallpaper = true) }
+            val result = WallpaperHelper.setWallpaper(context, item.uri, target)
+            _uiState.update { state ->
+                val message = result.fold(
+                    onSuccess = {
+                        when (target) {
+                            WallpaperTarget.HOME_SCREEN -> "Home screen wallpaper updated"
+                            WallpaperTarget.LOCK_SCREEN -> "Lock screen wallpaper updated"
+                            WallpaperTarget.BOTH -> "Home & lock screen wallpaper updated"
+                        }
+                    },
+                    onFailure = { error ->
+                        "Failed to set wallpaper: ${error.message ?: "Unknown error"}"
+                    }
+                )
+                state.copy(isSettingWallpaper = false, infoMessage = message)
+            }
+            onComplete()
         }
     }
 }

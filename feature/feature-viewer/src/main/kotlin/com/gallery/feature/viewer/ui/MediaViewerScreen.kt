@@ -1,6 +1,7 @@
 package com.gallery.feature.viewer.ui
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
@@ -87,6 +88,8 @@ import com.gallery.core.ui.components.DirectVaultTransferPermissionDialog
 import com.gallery.core.ui.components.MediaInfoBottomSheet
 import com.gallery.core.ui.components.MoveToAlbumDialog
 import com.gallery.core.ui.components.MoveToVaultAlbumDialog
+import com.gallery.core.ui.components.SetWallpaperDialog
+import com.gallery.core.ui.util.WallpaperHelper
 import com.gallery.core.ui.components.SleekVideoScrubber
 import com.gallery.core.ui.components.SwipeToDismissBox
 import com.gallery.feature.viewer.R
@@ -167,6 +170,7 @@ fun MediaViewerScreen(
     var itemToMoveToVault by remember { mutableStateOf<MediaItem?>(null) }
     var itemToAddToAlbum by remember { mutableStateOf<MediaItem?>(null) }
     var itemToMoveToAlbum by remember { mutableStateOf<MediaItem?>(null) }
+    var photoForWallpaper by remember { mutableStateOf<MediaItem.Photo?>(null) }
 
     // Close overflow menu if controls are toggled off
     LaunchedEffect(areControlsVisible) {
@@ -403,6 +407,11 @@ fun MediaViewerScreen(
                         onMoveToVault = { item ->
                             itemToMoveToVault = item
                         },
+                        onSetAsWallpaper = { item ->
+                            if (item is MediaItem.Photo) {
+                                photoForWallpaper = item
+                            }
+                        },
                         onShowInfo = {
                             showInfoSheet = true
                         }
@@ -432,6 +441,37 @@ fun MediaViewerScreen(
                 ) { Text(msg) }
             }
         }
+    }
+
+    // Set as Wallpaper Dialog
+    photoForWallpaper?.let { photo ->
+        SetWallpaperDialog(
+            imageUri = photo.uri,
+            isApplying = uiState.isSettingWallpaper,
+            onDismiss = { photoForWallpaper = null },
+            onSelectTarget = { target ->
+                viewModel.setWallpaper(photo, target) {
+                    photoForWallpaper = null
+                }
+            },
+            onOpenSystemPicker = {
+                photoForWallpaper = null
+                val intent = WallpaperHelper.createSystemWallpaperPickerIntent(
+                    context = context,
+                    imageUri = photo.uri,
+                    mimeType = photo.mimeType
+                )
+                if (intent != null) {
+                    try {
+                        context.startActivity(intent)
+                    } catch (_: ActivityNotFoundException) {
+                        viewModel.showInfoMessage("No system wallpaper picker available")
+                    }
+                } else {
+                    viewModel.showInfoMessage("No system wallpaper picker available")
+                }
+            }
+        )
     }
 
     // Move to Vault Album Dialog
@@ -1289,6 +1329,7 @@ private fun ViewerControlsOverlay(
     onShare: (MediaItem) -> Unit,
     onDelete: (MediaItem) -> Unit,
     onMoveToVault: (MediaItem) -> Unit,
+    onSetAsWallpaper: (MediaItem) -> Unit = {},
     onShowInfo: () -> Unit = {}
 ) {
     Box(
@@ -1410,6 +1451,22 @@ private fun ViewerControlsOverlay(
                                     onMoveToAlbum(item)
                                 }
                             )
+                            if (item is MediaItem.Photo) {
+                                DropdownMenuItem(
+                                    text = { Text("Set as wallpaper", color = Color.White) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Wallpaper,
+                                            contentDescription = null,
+                                            tint = Color.White
+                                        )
+                                    },
+                                    onClick = {
+                                        onMoreMenuExpandedChange(false)
+                                        onSetAsWallpaper(item)
+                                    }
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Move to Secure Folder", color = Color.White) },
                                 leadingIcon = {

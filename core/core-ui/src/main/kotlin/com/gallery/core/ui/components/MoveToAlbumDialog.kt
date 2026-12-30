@@ -22,6 +22,7 @@ import androidx.compose.material.icons.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -50,7 +51,11 @@ fun MoveToAlbumDialog(
     albums: List<Album>,
     currentAlbumId: Long? = null,
     onDismiss: () -> Unit,
-    onConfirm: (targetAlbum: Album?, newAlbumName: String?) -> Unit
+    onConfirm: (targetAlbum: Album?, newAlbumName: String?) -> Unit = { _, _ -> },
+    titleOverride: String? = null,
+    subtitleOverride: String? = null,
+    showDuplicateToggle: Boolean = false,
+    onConfirmWithOptions: ((targetAlbum: Album?, newAlbumName: String?, avoidDuplicates: Boolean) -> Unit)? = null
 ) {
     val eligibleAlbums = remember(albums, currentAlbumId) {
         albums.filter { album ->
@@ -66,6 +71,7 @@ fun MoveToAlbumDialog(
     var isCreatingNewAlbum by remember { mutableStateOf(false) }
     var newAlbumName by remember { mutableStateOf("") }
     var errorText by remember { mutableStateOf<String?>(null) }
+    var avoidDuplicates by remember { mutableStateOf(true) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -80,7 +86,7 @@ fun MoveToAlbumDialog(
         },
         title = {
             Text(
-                text = if (itemCount > 1) "Move $itemCount items to Album" else "Move to Album",
+                text = titleOverride ?: if (itemCount > 1) "Move $itemCount items to Album" else "Move to Album",
                 fontWeight = FontWeight.SemiBold
             )
         },
@@ -93,7 +99,7 @@ fun MoveToAlbumDialog(
             ) {
                 if (!isCreatingNewAlbum) {
                     Text(
-                        text = "Select a destination album or create a new one:",
+                        text = subtitleOverride ?: "Select a destination album or create a new one:",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -209,6 +215,27 @@ fun MoveToAlbumDialog(
                         Text("Back to Album List")
                     }
                 }
+
+                if (showDuplicateToggle) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { avoidDuplicates = !avoidDuplicates }
+                            .padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = avoidDuplicates,
+                            onCheckedChange = { avoidDuplicates = it }
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Avoid duplicates (reuse identical items already in Gallery)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
@@ -220,14 +247,22 @@ fun MoveToAlbumDialog(
                             errorText = "Album name cannot be empty"
                             return@Button
                         }
-                        onConfirm(null, trimmed)
+                        if (onConfirmWithOptions != null) {
+                            onConfirmWithOptions(null, trimmed, avoidDuplicates)
+                        } else {
+                            onConfirm(null, trimmed)
+                        }
                     } else {
                         val target = selectedAlbum
                         if (target == null) {
                             errorText = "Please select an album"
                             return@Button
                         }
-                        onConfirm(target, null)
+                        if (onConfirmWithOptions != null) {
+                            onConfirmWithOptions(target, null, avoidDuplicates)
+                        } else {
+                            onConfirm(target, null)
+                        }
                     }
                 },
                 enabled = if (isCreatingNewAlbum) newAlbumName.trim().isNotEmpty() else (selectedAlbum != null)

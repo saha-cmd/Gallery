@@ -20,6 +20,7 @@ interface SettingsRepository {
     suspend fun setDefaultGridColumns(columns: Int)
     suspend fun setThemeMode(mode: ThemeMode)
     suspend fun setMergeAlbums(enabled: Boolean)
+    suspend fun setSyncFavoritesWithSystem(enabled: Boolean)
     suspend fun setSelectEssentialAlbums(enabled: Boolean)
     suspend fun setEssentialAlbumNames(names: Set<String>)
     suspend fun toggleEssentialAlbum(albumName: String)

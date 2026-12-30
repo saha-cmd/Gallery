@@ -43,6 +43,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
@@ -257,13 +258,17 @@ class MediaRepositoryImpl @Inject constructor(
 
     override suspend fun toggleFavorite(mediaId: Long): Boolean = withContext(Dispatchers.IO) {
         val isCurrentlyFav = favoriteDao.isFavoriteSync(mediaId)
-        if (isCurrentlyFav) {
+        val newState = if (isCurrentlyFav) {
             favoriteDao.deleteFavorite(mediaId)
             false
         } else {
             favoriteDao.insertFavorite(FavoriteItemEntity(mediaId = mediaId))
             true
         }
+        if (settingsRepository.settings.first().syncFavoritesWithSystem) {
+            mirrorFavoriteToMediaStore(listOf(mediaId), newState)
+        }
+        newState
     }
 
     override suspend fun setFavorites(mediaIds: List<Long>, isFavorite: Boolean) = withContext(Dispatchers.IO) {
@@ -272,6 +277,96 @@ class MediaRepositoryImpl @Inject constructor(
         } else {
             favoriteDao.deleteFavorites(mediaIds)
         }
+        if (settingsRepository.settings.first().syncFavoritesWithSystem) {
+            mirrorFavoriteToMediaStore(mediaIds, isFavorite)
+        }
+    }
+
+    override suspend fun syncFavoritesWithSystemNow(): Result<Int> = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return@withContext Result.failure(
+                UnsupportedOperationException("System favorite sync requires Android 11+")
+            )
+        }
+        try {
+            val systemFavIds = querySystemFavoriteIds()
+            val roomFavIds = favoriteDao.getAllFavoriteIds().first().toSet()
+
+            // 1. Pull system IS_FAVORITE = 1 into Room
+            val toAddToRoom = systemFavIds - roomFavIds
+            if (toAddToRoom.isNotEmpty()) {
+                favoriteDao.insertFavorites(toAddToRoom.map { FavoriteItemEntity(it) })
+            }
+
+            // 2. Push Room favorites to MediaStore IS_FAVORITE = 1 (when silent write is permitted)
+            val toPushToSystem = roomFavIds - systemFavIds
+            var pushedCount = 0
+            if (toPushToSystem.isNotEmpty()) {
+                pushedCount = mirrorFavoriteToMediaStore(toPushToSystem.toList(), true)
+            }
+
+            Result.success(toAddToRoom.size + pushedCount)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun canWriteMediaStoreSilently(): Boolean {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+                MediaStore.canManageMedia(context) || Environment.isExternalStorageManager()
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                Environment.isExternalStorageManager()
+            else -> false
+        }
+    }
+
+    private fun querySystemFavoriteIds(): Set<Long> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptySet()
+        val ids = HashSet<Long>()
+        val projection = arrayOf(MediaStore.MediaColumns._ID)
+        val selection = "${MediaStore.MediaColumns.IS_FAVORITE} = 1"
+
+        fun queryCollection(collection: Uri) {
+            try {
+                context.contentResolver.query(collection, projection, selection, null, null)?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                    if (idCol >= 0) {
+                        while (cursor.moveToNext()) {
+                            ids.add(cursor.getLong(idCol))
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+        queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+        return ids
+    }
+
+    private fun mirrorFavoriteToMediaStore(mediaIds: List<Long>, isFavorite: Boolean): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || mediaIds.isEmpty()) return 0
+        if (!canWriteMediaStoreSilently()) return 0
+        var updated = 0
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.IS_FAVORITE, if (isFavorite) 1 else 0)
+        }
+        for (id in mediaIds) {
+            val imgUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+            val vidUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+            val rows = try {
+                val r = context.contentResolver.update(imgUri, values, null, null)
+                if (r > 0) r else context.contentResolver.update(vidUri, values, null, null)
+            } catch (_: SecurityException) {
+                0
+            } catch (_: Exception) {
+                0
+            }
+            if (rows > 0) updated++
+        }
+        return updated
     }
 
     // ── Custom Albums ───────────────────────────────────────────────────────

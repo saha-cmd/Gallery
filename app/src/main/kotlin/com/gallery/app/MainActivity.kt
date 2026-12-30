@@ -1,6 +1,9 @@
 package com.gallery.app
 
+import android.content.ContentUris
+import android.content.Intent
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,6 +16,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.rememberNavController
 import com.gallery.app.navigation.GalleryNavGraph
+import com.gallery.app.navigation.Screen
 import com.gallery.core.domain.model.ThemeMode
 import com.gallery.core.domain.repository.SettingsRepository
 import com.gallery.core.ui.theme.GalleryTheme
@@ -30,6 +34,8 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        val initialDestination = resolveStartDestination(intent)
+
         setContent {
             val themeMode by settingsRepository.themeMode.collectAsStateWithLifecycle(ThemeMode.SYSTEM)
 
@@ -39,9 +45,44 @@ class MainActivity : FragmentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     val navController = rememberNavController()
-                    GalleryNavGraph(navController = navController)
+                    GalleryNavGraph(
+                        navController = navController,
+                        startDestination = initialDestination
+                    )
                 }
             }
+        }
+    }
+
+    private fun resolveStartDestination(intent: Intent?): String {
+        if (intent?.action != Intent.ACTION_VIEW) return Screen.Gallery.route
+        val uri = intent.data ?: return Screen.Gallery.route
+        val resolvedMime = intent.type?.takeIf { it.isNotBlank() && it != "*/*" }
+            ?: try {
+                contentResolver.getType(uri)
+            } catch (_: Exception) {
+                null
+            }
+        val isVideo = resolvedMime?.startsWith("video/") == true ||
+            uri.toString().lowercase().contains("/video/")
+
+        val mediaStoreId = try {
+            val path = uri.path.orEmpty()
+            if (uri.authority == MediaStore.AUTHORITY &&
+                (path.contains("/images/media/") || path.contains("/video/media/"))
+            ) {
+                ContentUris.parseId(uri)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+        return if (mediaStoreId != null && mediaStoreId > 0L) {
+            Screen.Viewer.createRoute(mediaStoreId, isVideo, -1L)
+        } else {
+            Screen.ExternalViewer.createRoute(uri.toString(), isVideo, resolvedMime)
         }
     }
 }

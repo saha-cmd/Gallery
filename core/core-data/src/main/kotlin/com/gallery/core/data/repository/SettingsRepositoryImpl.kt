@@ -36,6 +36,7 @@ class SettingsRepositoryImpl @Inject constructor(
         val GRID_COLUMNS = intPreferencesKey("grid_columns")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val MERGE_ALBUMS = booleanPreferencesKey("merge_albums")
+        val SYNC_FAVORITES_WITH_SYSTEM = booleanPreferencesKey("sync_favorites_with_system")
         val SELECT_ESSENTIAL_ALBUMS = booleanPreferencesKey("select_essential_albums")
         val ESSENTIAL_ALBUM_NAMES = stringSetPreferencesKey("essential_album_names")
         val LAST_UPDATE_CHECK_MILLIS = longPreferencesKey("last_update_check_millis")
@@ -57,6 +58,7 @@ class SettingsRepositoryImpl @Inject constructor(
                 selectEssentialAlbums = preferences[PreferencesKeys.SELECT_ESSENTIAL_ALBUMS] ?: false,
                 essentialAlbumNames = preferences[PreferencesKeys.ESSENTIAL_ALBUM_NAMES] ?: emptySet(),
                 mergeAlbums = preferences[PreferencesKeys.MERGE_ALBUMS] ?: false,
+                syncFavoritesWithSystem = preferences[PreferencesKeys.SYNC_FAVORITES_WITH_SYSTEM] ?: false,
                 lastUpdateCheckMillis = preferences[PreferencesKeys.LAST_UPDATE_CHECK_MILLIS] ?: 0L,
                 skippedVersionCode = preferences[PreferencesKeys.SKIPPED_VERSION_CODE] ?: 0L,
                 skippedVersionName = preferences[PreferencesKeys.SKIPPED_VERSION_NAME] ?: "",
@@ -145,6 +147,12 @@ class SettingsRepositoryImpl @Inject constructor(
     override suspend fun setMergeAlbums(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.MERGE_ALBUMS] = enabled
+        }
+    }
+
+    override suspend fun setSyncFavoritesWithSystem(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.SYNC_FAVORITES_WITH_SYSTEM] = enabled
         }
     }
 

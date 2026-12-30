@@ -1,6 +1,7 @@
 package com.gallery.feature.gallery.ui
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -133,6 +134,7 @@ fun GalleryScreen(
     var showMoveAlbumsToGroupDialog by remember { mutableStateOf(false) }
     var albumToRename by remember { mutableStateOf<Album?>(null) }
     var albumToChangeCover by remember { mutableStateOf<Album?>(null) }
+    var photoForWallpaper by remember { mutableStateOf<MediaItem.Photo?>(null) }
     var showGroupAlbumsDialog by remember { mutableStateOf(false) }
     var preselectedAlbumKeysForGroup by remember { mutableStateOf<Set<String>>(emptySet()) }
     var groupToEditAlbums by remember { mutableStateOf<UserAlbumGroupUiModel?>(null) }
@@ -154,6 +156,11 @@ fun GalleryScreen(
     }
 
     selectedAlbum?.let { album ->
+        val existingGroupNames = remember(uiState.albumGroups) {
+            uiState.albumGroups.map { it.title }.distinct()
+        }
+        val currentGroupName = uiState.userGroupOverrides["album_${album.id}"]
+
         AlbumDetailScreen(
             album = album,
             onBack = viewModel::closeAlbum,
@@ -180,13 +187,22 @@ fun GalleryScreen(
             onAddSelectedToCustomAlbum = { targetAlbumId, _ -> viewModel.addSelectedToCustomAlbum(targetAlbumId) },
             onCreateAndAddSelectedToCustomAlbum = { name, _ -> viewModel.createAndAddSelectedToCustomAlbum(name) },
             onRemoveSelectedFromAlbum = { albumId, items -> viewModel.removeSelectedFromCustomAlbum(albumId, items) },
-            onRenameAlbum = { albumId, newName -> viewModel.renameCustomAlbum(albumId, newName) },
+            onRenameAlbum = { targetAlbum, newName -> viewModel.renameAlbum(targetAlbum, newName) },
+            onChangeCover = { targetAlbum, coverUri -> viewModel.setAlbumCover(targetAlbum, coverUri) },
+            onMoveToGroup = { targetAlbum, groupName -> viewModel.setAlbumGroup(targetAlbum, groupName) },
+            onResetAlbumGroup = { targetAlbum -> viewModel.resetAlbumGroup(targetAlbum) },
+            existingGroupNames = existingGroupNames,
+            currentGroupName = currentGroupName,
             onDeleteAlbum = { albumId -> viewModel.deleteCustomAlbum(albumId) },
             onAddItemsToAlbum = { albumId, items -> viewModel.addItemsToCustomAlbum(albumId, items) },
+            isSettingWallpaper = uiState.isSettingWallpaper,
+            onSetWallpaper = { photo, target, onComplete ->
+                viewModel.setWallpaper(photo, target, onComplete)
+            },
+            onShowMessage = viewModel::showMessage,
             getSavedScrollPosition = viewModel::getGridScrollPosition,
             onSaveScrollPosition = viewModel::saveGridScrollPosition,
-            columnCount = gridColumns,
-            onColumnCountChanged = viewModel::setGridColumns
+            columnCount = gridColumns
         )
         return
     }
@@ -382,6 +398,7 @@ fun GalleryScreen(
             } else if (uiState.isSelectionMode) {
                 SelectionTopBar(
                     selectedCount = uiState.selectedItemIds.size,
+                    singleSelectedPhoto = uiState.selectedItems.singleOrNull() as? MediaItem.Photo,
                     onClearSelection = viewModel::clearSelection,
                     onSelectAll = viewModel::selectAll,
                     onShare = { shareSelectedMedia() },
@@ -389,7 +406,8 @@ fun GalleryScreen(
                     onMoveToVault = { showMoveToVaultDialog = true },
                     onToggleFavorite = viewModel::toggleFavoritesForSelected,
                     onAddToAlbum = { showAddToAlbumDialog = true },
-                    onMoveToAlbum = { showMoveToAlbumDialog = true }
+                    onMoveToAlbum = { showMoveToAlbumDialog = true },
+                    onSetAsWallpaper = { photoForWallpaper = it }
                 )
             } else {
                 GalleryTopBar(
@@ -538,7 +556,7 @@ fun GalleryScreen(
 
             // Floating Bottom Navigation Bar (Timeline, Albums, Videos)
             AnimatedVisibility(
-                visible = !uiState.isSelectionMode && !uiState.isAlbumSelectionMode,
+                visible = !uiState.isSelectionMode && !uiState.isAlbumSelectionMode && !showDuplicateAnalyzerSheet,
                 enter = slideInVertically(initialOffsetY = { it * 2 }) + fadeIn(),
                 exit = slideOutVertically(targetOffsetY = { it * 2 }) + fadeOut(),
                 modifier = Modifier
@@ -884,6 +902,40 @@ fun GalleryScreen(
     }
 
     // Move to Secure Folder Album selection dialog
+    // Set as Wallpaper Dialog (Main Grid Selection)
+    photoForWallpaper?.let { photo ->
+        com.gallery.core.ui.components.SetWallpaperDialog(
+            imageUri = photo.uri,
+            isApplying = uiState.isSettingWallpaper,
+            onDismiss = { photoForWallpaper = null },
+            onSelectTarget = { target ->
+                viewModel.setWallpaper(photo, target) { success ->
+                    photoForWallpaper = null
+                    if (success) {
+                        viewModel.clearSelection()
+                    }
+                }
+            },
+            onOpenSystemPicker = {
+                photoForWallpaper = null
+                val intent = com.gallery.core.ui.util.WallpaperHelper.createSystemWallpaperPickerIntent(
+                    context = context,
+                    imageUri = photo.uri,
+                    mimeType = photo.mimeType
+                )
+                if (intent != null) {
+                    try {
+                        context.startActivity(intent)
+                    } catch (_: ActivityNotFoundException) {
+                        viewModel.showMessage("No system wallpaper picker available")
+                    }
+                } else {
+                    viewModel.showMessage("No system wallpaper picker available")
+                }
+            }
+        )
+    }
+
     if (showMoveToVaultDialog) {
         MoveToVaultAlbumDialog(
             itemCount = uiState.selectedItemIds.size,
@@ -935,6 +987,9 @@ fun GalleryScreen(
     )
 
     if (showDuplicateAnalyzerSheet) {
+        BackHandler {
+            showDuplicateAnalyzerSheet = false
+        }
         DuplicateAnalyzerSheet(
             isScanning = duplicateScanState.isScanning,
             scannedCount = duplicateScanState.scannedCount,
@@ -1049,6 +1104,7 @@ private fun GalleryTopBar(
 @Composable
 private fun SelectionTopBar(
     selectedCount: Int,
+    singleSelectedPhoto: MediaItem.Photo? = null,
     onClearSelection: () -> Unit,
     onSelectAll: () -> Unit,
     onShare: () -> Unit,
@@ -1056,7 +1112,8 @@ private fun SelectionTopBar(
     onMoveToVault: () -> Unit,
     onToggleFavorite: () -> Unit,
     onAddToAlbum: () -> Unit,
-    onMoveToAlbum: () -> Unit
+    onMoveToAlbum: () -> Unit,
+    onSetAsWallpaper: (MediaItem.Photo) -> Unit = {}
 ) {
     var showMoreMenu by remember { mutableStateOf(false) }
 
@@ -1130,6 +1187,18 @@ private fun SelectionTopBar(
                             onMoveToAlbum()
                         }
                     )
+                    if (selectedCount == 1 && singleSelectedPhoto != null) {
+                        DropdownMenuItem(
+                            text = { Text("Set as wallpaper") },
+                            leadingIcon = {
+                                Icon(Icons.Outlined.Wallpaper, contentDescription = null)
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                onSetAsWallpaper(singleSelectedPhoto)
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Move to Secure Folder") },
                         leadingIcon = {

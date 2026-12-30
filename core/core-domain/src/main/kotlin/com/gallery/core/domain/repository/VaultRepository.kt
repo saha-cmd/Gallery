@@ -7,6 +7,9 @@ import com.gallery.core.domain.model.StagedVaultItem
 import com.gallery.core.domain.model.VaultItem
 import com.gallery.core.domain.model.VaultMoveRequest
 import com.gallery.core.domain.model.VaultMoveResult
+import com.gallery.core.domain.model.VaultRestoreBatchResult
+import com.gallery.core.domain.model.VaultRestoreDestination
+import com.gallery.core.domain.model.VaultRestoreItemResult
 import kotlinx.coroutines.flow.Flow
 import java.io.File
 
@@ -28,7 +31,21 @@ interface VaultRepository {
     suspend fun commitStagedVaultItems(stagedItems: List<StagedVaultItem>): Result<List<VaultItem>> = finalizeMoveToVault(stagedItems)
     suspend fun rollbackStagedVaultItems(stagedItems: List<StagedVaultItem>) = rollbackMoveToVault(stagedItems)
     suspend fun removeFromVault(vaultItem: VaultItem): Result<Unit>
-    suspend fun restoreToGallery(vaultItem: VaultItem): Result<Uri>
+    suspend fun restoreToGallery(
+        vaultItem: VaultItem,
+        destination: VaultRestoreDestination,
+        avoidDuplicates: Boolean = true
+    ): Result<VaultRestoreItemResult>
+    suspend fun restoreBatchToGallery(
+        vaultItems: List<VaultItem>,
+        destination: VaultRestoreDestination,
+        avoidDuplicates: Boolean = true,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): VaultRestoreBatchResult
+    suspend fun moveMatchedExistingUrisToRelativePath(
+        uris: List<Uri>,
+        targetRelativePath: String
+    ): Int
     suspend fun decryptVaultItem(vaultItem: VaultItem): Result<ByteArray>
     suspend fun getDecryptedTempFile(vaultItem: VaultItem): Result<File>
     suspend fun addFileToVault(

@@ -16,14 +16,20 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.gallery.core.data.db.CustomAlbumDao
+import com.gallery.core.data.db.CustomAlbumItemEntity
 import com.gallery.core.data.db.VaultDao
 import com.gallery.core.data.db.VaultItemEntity
 import com.gallery.core.data.permissions.MediaPermissionManager
+import com.gallery.core.domain.model.Album
 import com.gallery.core.domain.model.PendingVaultItem
 import com.gallery.core.domain.model.StagedVaultItem
 import com.gallery.core.domain.model.VaultItem
 import com.gallery.core.domain.model.VaultMoveRequest
 import com.gallery.core.domain.model.VaultMoveResult
+import com.gallery.core.domain.model.VaultRestoreBatchResult
+import com.gallery.core.domain.model.VaultRestoreDestination
+import com.gallery.core.domain.model.VaultRestoreItemResult
 import com.gallery.core.domain.repository.VaultRepository
 import com.gallery.core.security.vault.VaultCryptoManager
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -50,6 +56,7 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 class VaultRepositoryImpl @Inject constructor(
     @ApplicationContext private val context: Context,
     private val vaultDao: VaultDao,
+    private val customAlbumDao: CustomAlbumDao,
     private val cryptoManager: VaultCryptoManager
 ) : VaultRepository {
 
@@ -198,21 +205,35 @@ class VaultRepositoryImpl @Inject constructor(
 
                 // Phase 1B: Direct silent deletion if canModifyMediaSilently() is true
                 if (canModifyMediaSilently()) {
-                    val committedItems = commitPendingItems(stagedItems)
+                    val remainingToDelete = mutableListOf<StagedVaultItem>()
                     for (item in stagedItems) {
-                        try {
-                            val diskPath = item.diskPath
-                            if (!diskPath.isNullOrEmpty()) {
+                        var deleted = false
+                        val diskPath = item.diskPath
+                        if (!diskPath.isNullOrEmpty()) {
+                            try {
                                 val file = File(diskPath)
-                                if (file.exists()) file.delete()
+                                if (!file.exists() || file.delete()) {
+                                    deleted = true
+                                }
                                 android.media.MediaScannerConnection.scanFile(context, arrayOf(diskPath), null, null)
+                            } catch (_: SecurityException) {
+                                deleted = false
                             }
-                        } catch (_: Exception) {}
+                        }
                         try {
-                            context.contentResolver.delete(item.sourceUri, null, null)
-                        } catch (_: Exception) {}
+                            val rows = context.contentResolver.delete(item.sourceUri, null, null)
+                            if (rows > 0) deleted = true
+                        } catch (_: SecurityException) {
+                            deleted = false
+                        }
+                        if (!deleted) {
+                            remainingToDelete.add(item)
+                        }
                     }
-                    return@withContext VaultMoveResult.Success(committedItems)
+                    if (remainingToDelete.isEmpty()) {
+                        val committedItems = commitPendingItems(stagedItems)
+                        return@withContext VaultMoveResult.Success(committedItems)
+                    }
                 }
 
                 val uris = stagedItems.map { it.sourceUri }
@@ -446,65 +467,502 @@ class VaultRepositoryImpl @Inject constructor(
             }
         }
 
-    override suspend fun restoreToGallery(vaultItem: VaultItem): Result<Uri> =
-        withContext(Dispatchers.IO) {
-            try {
-                val fileName = vaultItem.originalName.ifEmpty {
-                    if (vaultItem.isVideo) "VID_RESTORED_${System.currentTimeMillis()}.mp4"
-                    else "IMG_RESTORED_${System.currentTimeMillis()}.jpg"
-                }
-                val mimeType = vaultItem.mimeType.ifEmpty {
-                    if (vaultItem.isVideo) "video/mp4" else "image/jpeg"
-                }
+    private data class ExistingMediaRef(
+        val id: Long,
+        val uri: Uri,
+        val displayName: String,
+        val relativePath: String,
+        val sizeBytes: Long,
+        val isVideo: Boolean
+    )
 
-                val contentValues = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        val relativePath = if (vaultItem.isVideo) {
-                            Environment.DIRECTORY_MOVIES + "/Gallery"
-                        } else {
-                            Environment.DIRECTORY_PICTURES + "/Gallery"
-                        }
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
-                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+    private class MediaStoreLookupIndex(
+        val bySizeAndType: Map<Pair<Boolean, Long>, List<ExistingMediaRef>>,
+        val namesInFolder: MutableSet<Pair<String, String>>
+    )
+
+    private fun sanitizeAlbumName(raw: String): String =
+        raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "Gallery" }
+
+    private fun normalizeRelativePath(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        return if (trimmed.endsWith("/")) trimmed else "$trimmed/"
+    }
+
+    private fun resolveDestinationAlbumName(destination: VaultRestoreDestination): String = when (destination) {
+        is VaultRestoreDestination.ExistingDeviceAlbum -> sanitizeAlbumName(destination.album.name)
+        is VaultRestoreDestination.ExistingCustomAlbum -> sanitizeAlbumName(destination.album.name)
+        is VaultRestoreDestination.NewAlbum -> sanitizeAlbumName(destination.albumName)
+    }
+
+    private fun resolveBaseRelativePath(destination: VaultRestoreDestination): String {
+        val sanitizedName = resolveDestinationAlbumName(destination)
+        return when (destination) {
+            is VaultRestoreDestination.NewAlbum,
+            is VaultRestoreDestination.ExistingCustomAlbum -> "${Environment.DIRECTORY_DCIM}/$sanitizedName/"
+            is VaultRestoreDestination.ExistingDeviceAlbum -> {
+                var queriedPath: String? = null
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && destination.album.items.isNotEmpty()) {
+                    for (item in destination.album.items) {
+                        try {
+                            context.contentResolver.query(
+                                item.uri,
+                                arrayOf(MediaStore.MediaColumns.RELATIVE_PATH),
+                                null,
+                                null,
+                                null
+                            )?.use { cursor ->
+                                if (cursor.moveToFirst()) {
+                                    val col = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                                    if (col >= 0) {
+                                        val path = cursor.getString(col)
+                                        if (!path.isNullOrBlank()) {
+                                            queriedPath = normalizeRelativePath(path)
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {}
+                        if (queriedPath != null) break
                     }
                 }
-
-                val targetCollection = if (vaultItem.isVideo) {
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                } else {
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                }
-
-                val restoredUri = context.contentResolver.insert(targetCollection, contentValues)
-                    ?: return@withContext Result.failure(IOException("Failed to create MediaStore entry for restored media"))
-
-                context.contentResolver.openOutputStream(restoredUri)?.use { out ->
-                    cryptoManager.decryptToStream(vaultItem.encryptedFilePath, vaultItem.iv, out)
-                } ?: return@withContext Result.failure(IOException("Failed to write to restored URI: $restoredUri"))
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    contentValues.clear()
-                    contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    context.contentResolver.update(restoredUri, contentValues, null, null)
-                }
-
-                // Delete encrypted file and thumbnail from vault storage
-                File(vaultItem.encryptedFilePath).delete()
-                val vthumbFile = File(context.filesDir, "vault/thumbnails/${vaultItem.id}.vthumb")
-                if (vthumbFile.exists()) vthumbFile.delete()
-                val legacyThumb = File(context.filesDir, "vault/thumbnails/${vaultItem.id}.jpg")
-                if (legacyThumb.exists()) legacyThumb.delete()
-
-                // Delete record from database
-                vaultDao.deleteById(vaultItem.id)
-
-                Result.success(restoredUri)
-            } catch (e: Exception) {
-                Result.failure(e)
+                queriedPath ?: "${Environment.DIRECTORY_DCIM}/$sanitizedName/"
             }
         }
+    }
+
+    private fun resolveItemRelativePath(
+        baseRelativePath: String,
+        albumName: String,
+        isVideo: Boolean
+    ): String {
+        val normalized = normalizeRelativePath(baseRelativePath)
+        val sanitized = sanitizeAlbumName(albumName)
+        if (normalized.isEmpty()) return "${Environment.DIRECTORY_DCIM}/$sanitized/"
+        val lower = normalized.lowercase()
+        return when {
+            isVideo && lower.startsWith("pictures/") -> "${Environment.DIRECTORY_DCIM}/$sanitized/"
+            !isVideo && lower.startsWith("movies/") -> "${Environment.DIRECTORY_DCIM}/$sanitized/"
+            else -> normalized
+        }
+    }
+
+    private fun buildMediaStoreLookupIndex(): MediaStoreLookupIndex {
+        val bySizeAndType = HashMap<Pair<Boolean, Long>, MutableList<ExistingMediaRef>>()
+        val namesInFolder = HashSet<Pair<String, String>>()
+
+        fun queryCollection(collectionUri: Uri, isVideo: Boolean) {
+            val projection = mutableListOf(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE
+            ).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add(MediaStore.MediaColumns.RELATIVE_PATH)
+                }
+            }.toTypedArray()
+
+            try {
+                context.contentResolver.query(collectionUri, projection, null, null, null)?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                    val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    } else -1
+
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idCol)
+                        val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                        val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                        val relPath = if (relCol >= 0) normalizeRelativePath(cursor.getString(relCol)) else ""
+                        val contentUri = ContentUris.withAppendedId(collectionUri, id)
+                        if (size > 0L) {
+                            bySizeAndType.getOrPut(isVideo to size) { mutableListOf() }
+                                .add(ExistingMediaRef(id, contentUri, name, relPath, size, isVideo))
+                        }
+                        if (name.isNotBlank()) {
+                            namesInFolder.add(relPath.lowercase() to name.lowercase())
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, isVideo = false)
+        queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, isVideo = true)
+        return MediaStoreLookupIndex(bySizeAndType, namesInFolder)
+    }
+
+    private fun computeFileSha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(8192)
+        FileInputStream(file).use { input ->
+            var read: Int
+            while (input.read(buffer).also { read = it } != -1) {
+                md.update(buffer, 0, read)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun computeUriSha256(uri: Uri): String? {
+        return try {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(8192)
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                var read: Int
+                while (input.read(buffer).also { read = it } != -1) {
+                    md.update(buffer, 0, read)
+                }
+            } ?: return null
+            md.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun generateUniqueDisplayName(
+        desiredName: String,
+        targetRelativePath: String,
+        namesInFolder: MutableSet<Pair<String, String>>
+    ): String {
+        val folderKey = targetRelativePath.lowercase()
+        if (!namesInFolder.contains(folderKey to desiredName.lowercase())) {
+            return desiredName
+        }
+        val dotIndex = desiredName.lastIndexOf('.')
+        val base = if (dotIndex > 0) desiredName.substring(0, dotIndex) else desiredName
+        val ext = if (dotIndex > 0) desiredName.substring(dotIndex) else ""
+        var counter = 2
+        while (counter < 10_000) {
+            val candidate = "${base}_$counter$ext"
+            if (!namesInFolder.contains(folderKey to candidate.lowercase())) {
+                return candidate
+            }
+            counter++
+        }
+        return "${base}_${System.currentTimeMillis()}$ext"
+    }
+
+    private suspend fun cleanupRestoredVaultArtifacts(vaultItem: VaultItem) {
+        try {
+            val encFile = File(vaultItem.encryptedFilePath)
+            if (encFile.exists()) encFile.delete()
+        } catch (_: Exception) {}
+        try {
+            val vthumbFile = File(context.filesDir, "vault/thumbnails/${vaultItem.id}.vthumb")
+            if (vthumbFile.exists()) vthumbFile.delete()
+        } catch (_: Exception) {}
+        try {
+            val legacyThumb = File(context.filesDir, "vault/thumbnails/${vaultItem.id}.jpg")
+            if (legacyThumb.exists()) legacyThumb.delete()
+        } catch (_: Exception) {}
+        try {
+            val tempJpg = File(context.cacheDir, "vault_secure_temp/vault_temp_${vaultItem.id}.jpg")
+            if (tempJpg.exists()) tempJpg.delete()
+            val tempMp4 = File(context.cacheDir, "vault_secure_temp/vault_temp_${vaultItem.id}.mp4")
+            if (tempMp4.exists()) tempMp4.delete()
+        } catch (_: Exception) {}
+        vaultDao.deleteById(vaultItem.id)
+    }
+
+    private suspend fun restoreSingleInternal(
+        vaultItem: VaultItem,
+        destination: VaultRestoreDestination,
+        targetAlbumName: String,
+        baseRelativePath: String,
+        avoidDuplicates: Boolean,
+        index: MediaStoreLookupIndex,
+        existingUriHashCache: MutableMap<Uri, String>,
+        batchRestoredHashes: MutableSet<String>
+    ): Result<VaultRestoreItemResult> {
+        val tempDir = File(context.cacheDir, "vault_secure_temp").apply { mkdirs() }
+        cryptoManager.ensureNomediaMarkers()
+        val ext = if (vaultItem.isVideo) ".mp4" else ".jpg"
+        val tempFile = File(tempDir, "restore_tmp_${vaultItem.id}_${System.nanoTime()}$ext")
+
+        return try {
+            cryptoManager.decryptToFile(vaultItem.encryptedFilePath, vaultItem.iv, tempFile)
+            if (!tempFile.exists() || tempFile.length() <= 0L) {
+                return Result.failure(IOException("Decrypted temp file is empty for ${vaultItem.originalName}"))
+            }
+
+            val itemTargetRelPath = resolveItemRelativePath(baseRelativePath, targetAlbumName, vaultItem.isVideo)
+            val customAlbumDbId = if (destination is VaultRestoreDestination.ExistingCustomAlbum) {
+                if (Album.isCustomAlbumId(destination.album.id)) {
+                    Album.fromCustomAlbumDisplayId(destination.album.id)
+                } else {
+                    destination.album.id
+                }
+            } else null
+
+            val sha256 = if (avoidDuplicates) computeFileSha256(tempFile) else null
+
+            if (avoidDuplicates && sha256 != null) {
+                // Case B: Identical copy already restored earlier in this exact same batch
+                if (sha256 in batchRestoredHashes) {
+                    cleanupRestoredVaultArtifacts(vaultItem)
+                    return Result.success(VaultRestoreItemResult.SkippedDuplicateInBatch)
+                }
+
+                // Case A: Identical copy already exists in MediaStore (e.g., leaked original)
+                val candidates = index.bySizeAndType[vaultItem.isVideo to tempFile.length()].orEmpty()
+                for (existing in candidates) {
+                    val existingHash = existingUriHashCache.getOrPut(existing.uri) {
+                        computeUriSha256(existing.uri).orEmpty()
+                    }
+                    if (existingHash.isNotEmpty() && existingHash == sha256) {
+                        MediaRepositoryImpl.unhideMediaIds(listOf(existing.id))
+                        if (customAlbumDbId != null) {
+                            customAlbumDao.insertAlbumItems(
+                                listOf(CustomAlbumItemEntity(albumId = customAlbumDbId, mediaId = existing.id))
+                            )
+                        }
+                        var needsMovePermission = false
+                        if (destination !is VaultRestoreDestination.ExistingCustomAlbum &&
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                            !existing.relativePath.equals(itemTargetRelPath, ignoreCase = true)
+                        ) {
+                            val updateValues = ContentValues().apply {
+                                put(MediaStore.MediaColumns.RELATIVE_PATH, itemTargetRelPath)
+                            }
+                            val updatedRows = try {
+                                context.contentResolver.update(existing.uri, updateValues, null, null)
+                            } catch (_: SecurityException) {
+                                0
+                            } catch (_: Exception) {
+                                0
+                            }
+                            if (updatedRows <= 0) {
+                                needsMovePermission = true
+                            }
+                        }
+                        batchRestoredHashes.add(sha256)
+                        cleanupRestoredVaultArtifacts(vaultItem)
+                        return Result.success(
+                            VaultRestoreItemResult.MatchedExisting(
+                                uri = existing.uri,
+                                mediaId = existing.id,
+                                needsMovePermission = needsMovePermission,
+                                targetRelativePath = itemTargetRelPath
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Normal restore: insert new MediaStore entry with IS_PENDING = 1
+            val rawName = vaultItem.originalName.ifBlank {
+                if (vaultItem.isVideo) "VID_RESTORED_${System.currentTimeMillis()}.mp4"
+                else "IMG_RESTORED_${System.currentTimeMillis()}.jpg"
+            }.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+
+            val uniqueName = generateUniqueDisplayName(rawName, itemTargetRelPath, index.namesInFolder)
+            val mimeType = vaultItem.mimeType.ifBlank {
+                if (vaultItem.isVideo) "video/mp4" else "image/jpeg"
+            }
+            val nowSec = System.currentTimeMillis() / 1000L
+            val dateSec = if (vaultItem.addedAt > 0L) vaultItem.addedAt / 1000L else nowSec
+
+            val targetCollection = if (vaultItem.isVideo) {
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            }
+
+            var actualRelPath = itemTargetRelPath
+            fun buildInsertValues(relPath: String): ContentValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, uniqueName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.DATE_ADDED, dateSec)
+                put(MediaStore.MediaColumns.DATE_MODIFIED, nowSec)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+            }
+
+            val restoredUri = try {
+                context.contentResolver.insert(targetCollection, buildInsertValues(actualRelPath))
+            } catch (e: IllegalArgumentException) {
+                // Only fall back to Pictures/ or Movies/ if OS rejects DCIM/ for that MIME type
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val fallbackRoot = if (vaultItem.isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+                    actualRelPath = "$fallbackRoot/$targetAlbumName/"
+                    context.contentResolver.insert(targetCollection, buildInsertValues(actualRelPath))
+                } else {
+                    throw e
+                }
+            } ?: return Result.failure(IOException("Failed to create MediaStore entry for $uniqueName"))
+
+            try {
+                var writtenBytes = 0L
+                val outStream = context.contentResolver.openOutputStream(restoredUri)
+                    ?: throw IOException("Failed to open output stream for $restoredUri")
+                outStream.use { out ->
+                    FileInputStream(tempFile).use { input ->
+                        val buffer = ByteArray(8192)
+                        var read: Int
+                        while (input.read(buffer).also { read = it } != -1) {
+                            out.write(buffer, 0, read)
+                            writtenBytes += read
+                        }
+                    }
+                    out.flush()
+                }
+                if (writtenBytes <= 0L || writtenBytes != tempFile.length()) {
+                    throw IOException("Written byte count mismatch ($writtenBytes vs ${tempFile.length()})")
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val publishValues = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    context.contentResolver.update(restoredUri, publishValues, null, null)
+                }
+            } catch (writeErr: Exception) {
+                try {
+                    context.contentResolver.delete(restoredUri, null, null)
+                } catch (_: Exception) {}
+                return Result.failure(writeErr)
+            }
+
+            val mediaId = ContentUris.parseId(restoredUri)
+            if (customAlbumDbId != null) {
+                customAlbumDao.insertAlbumItems(
+                    listOf(CustomAlbumItemEntity(albumId = customAlbumDbId, mediaId = mediaId))
+                )
+            }
+            if (sha256 != null) {
+                batchRestoredHashes.add(sha256)
+            }
+            index.namesInFolder.add(actualRelPath.lowercase() to uniqueName.lowercase())
+            cleanupRestoredVaultArtifacts(vaultItem)
+
+            Result.success(VaultRestoreItemResult.RestoredNew(restoredUri, mediaId, actualRelPath))
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            try {
+                if (tempFile.exists()) tempFile.delete()
+            } catch (_: Exception) {}
+        }
+    }
+
+    override suspend fun restoreToGallery(
+        vaultItem: VaultItem,
+        destination: VaultRestoreDestination,
+        avoidDuplicates: Boolean
+    ): Result<VaultRestoreItemResult> = withContext(Dispatchers.IO) {
+        val targetAlbumName = resolveDestinationAlbumName(destination)
+        val baseRelPath = resolveBaseRelativePath(destination)
+        val index = if (avoidDuplicates) buildMediaStoreLookupIndex() else MediaStoreLookupIndex(emptyMap(), hashSetOf())
+        restoreSingleInternal(
+            vaultItem = vaultItem,
+            destination = destination,
+            targetAlbumName = targetAlbumName,
+            baseRelativePath = baseRelPath,
+            avoidDuplicates = avoidDuplicates,
+            index = index,
+            existingUriHashCache = HashMap(),
+            batchRestoredHashes = HashSet()
+        )
+    }
+
+    override suspend fun restoreBatchToGallery(
+        vaultItems: List<VaultItem>,
+        destination: VaultRestoreDestination,
+        avoidDuplicates: Boolean,
+        onProgress: (current: Int, total: Int) -> Unit
+    ): VaultRestoreBatchResult = withContext(Dispatchers.IO) {
+        val targetAlbumName = resolveDestinationAlbumName(destination)
+        val baseRelPath = resolveBaseRelativePath(destination)
+        val index = buildMediaStoreLookupIndex()
+        val existingUriHashCache = HashMap<Uri, String>()
+        val batchRestoredHashes = HashSet<String>()
+
+        var restoredCount = 0
+        var deduplicatedCount = 0
+        var failedCount = 0
+        val matchedUrisToMove = mutableListOf<Uri>()
+        var lastTargetRelPath: String? = baseRelPath
+
+        vaultItems.forEachIndexed { idx, item ->
+            val res = restoreSingleInternal(
+                vaultItem = item,
+                destination = destination,
+                targetAlbumName = targetAlbumName,
+                baseRelativePath = baseRelPath,
+                avoidDuplicates = avoidDuplicates,
+                index = index,
+                existingUriHashCache = existingUriHashCache,
+                batchRestoredHashes = batchRestoredHashes
+            )
+            res.onSuccess { itemRes ->
+                when (itemRes) {
+                    is VaultRestoreItemResult.RestoredNew -> {
+                        restoredCount++
+                        lastTargetRelPath = itemRes.relativePath
+                    }
+                    is VaultRestoreItemResult.MatchedExisting -> {
+                        deduplicatedCount++
+                        lastTargetRelPath = itemRes.targetRelativePath
+                        if (itemRes.needsMovePermission) {
+                            matchedUrisToMove.add(itemRes.uri)
+                        }
+                    }
+                    is VaultRestoreItemResult.SkippedDuplicateInBatch -> {
+                        deduplicatedCount++
+                    }
+                }
+            }.onFailure {
+                failedCount++
+            }
+            onProgress(idx + 1, vaultItems.size)
+        }
+
+        val permissionIntentSender = if (matchedUrisToMove.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                MediaStore.createWriteRequest(context.contentResolver, matchedUrisToMove).intentSender
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+
+        VaultRestoreBatchResult(
+            restoredCount = restoredCount,
+            deduplicatedCount = deduplicatedCount,
+            failedCount = failedCount,
+            targetAlbumName = targetAlbumName,
+            permissionIntentSender = permissionIntentSender,
+            matchedExistingUrisToMove = matchedUrisToMove,
+            targetRelativePath = lastTargetRelPath
+        )
+    }
+
+    override suspend fun moveMatchedExistingUrisToRelativePath(
+        uris: List<Uri>,
+        targetRelativePath: String
+    ): Int = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || uris.isEmpty()) return@withContext 0
+        val normalized = normalizeRelativePath(targetRelativePath)
+        var moved = 0
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.RELATIVE_PATH, normalized)
+        }
+        for (uri in uris) {
+            try {
+                if (context.contentResolver.update(uri, values, null, null) > 0) {
+                    moved++
+                }
+            } catch (_: Exception) {}
+        }
+        moved
+    }
 
     override suspend fun decryptVaultItem(vaultItem: VaultItem): Result<ByteArray> =
         withContext(Dispatchers.IO) {

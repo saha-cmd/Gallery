@@ -16,6 +16,7 @@ import com.gallery.core.domain.model.AppUpdateInfo
 import com.gallery.core.domain.model.AppUpdateState
 import com.gallery.core.domain.model.ThemeMode
 import com.gallery.core.domain.repository.AppUpdateRepository
+import com.gallery.core.domain.repository.MediaRepository
 import com.gallery.core.domain.repository.SettingsRepository
 import com.gallery.core.domain.usecase.GetAlbumsUseCase
 import com.gallery.core.domain.usecase.GetAutoHideControlsSettingUseCase
@@ -78,6 +79,7 @@ class SettingsViewModel @Inject constructor(
     getThemeModeUseCase: GetThemeModeUseCase,
     private val setThemeModeUseCase: SetThemeModeUseCase,
     private val settingsRepository: SettingsRepository,
+    private val mediaRepository: MediaRepository,
     getAlbumsUseCase: GetAlbumsUseCase,
     private val appUpdateRepository: AppUpdateRepository
 ) : ViewModel() {
@@ -99,6 +101,13 @@ class SettingsViewModel @Inject constructor(
     val mergeAlbums: StateFlow<Boolean> = settingsRepository.settings
         .map { it.mergeAlbums }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val syncFavoritesWithSystem: StateFlow<Boolean> = settingsRepository.settings
+        .map { it.syncFavoritesWithSystem }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    private val _favoriteSyncMessage = MutableStateFlow<String?>(null)
+    val favoriteSyncMessage: StateFlow<String?> = _favoriteSyncMessage.asStateFlow()
 
     val selectEssentialAlbums: StateFlow<Boolean> = settingsRepository.settings
         .map { it.selectEssentialAlbums }
@@ -189,6 +198,32 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             settingsRepository.setMergeAlbums(enabled)
         }
+    }
+
+    fun setSyncFavoritesWithSystem(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setSyncFavoritesWithSystem(enabled)
+            if (enabled) {
+                syncFavoritesNow()
+            }
+        }
+    }
+
+    fun syncFavoritesNow() {
+        viewModelScope.launch {
+            val result = mediaRepository.syncFavoritesWithSystemNow()
+            _favoriteSyncMessage.value = result.fold(
+                onSuccess = { count ->
+                    if (count > 0) "Synced $count favorite item(s) with system"
+                    else "Favorites are already up to date"
+                },
+                onFailure = { e -> e.message ?: "Unable to sync favorites" }
+            )
+        }
+    }
+
+    fun clearFavoriteSyncMessage() {
+        _favoriteSyncMessage.value = null
     }
 
     fun setSelectEssentialAlbums(enabled: Boolean) {

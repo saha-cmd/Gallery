@@ -1,20 +1,24 @@
 package com.gallery.feature.gallery.ui
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.IntentSender
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
-import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.*
@@ -22,6 +26,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -30,15 +35,33 @@ import com.gallery.core.domain.model.Album
 import com.gallery.core.domain.model.MediaItem
 import com.gallery.core.ui.components.AddToAlbumDialog
 import com.gallery.core.ui.components.AnimatedPinchGridContainer
+import com.gallery.core.ui.components.ChangeAlbumCoverDialog
 import com.gallery.core.ui.components.CreateAlbumDialog
 import com.gallery.core.ui.components.EmptyStateView
 import com.gallery.core.ui.components.GridScrollPosition
 import com.gallery.core.ui.components.MediaThumbnail
+import com.gallery.core.ui.components.MoveAlbumToVaultDialog
 import com.gallery.core.ui.components.MoveToAlbumDialog
+import com.gallery.core.ui.components.MoveToGroupDialog
 import com.gallery.core.ui.components.MoveToVaultAlbumDialog
+import com.gallery.core.ui.components.SetWallpaperDialog
 import com.gallery.core.ui.components.VerticalFastScrollbar
 import com.gallery.core.ui.components.gridThumbnailTargetSize
 import com.gallery.core.ui.components.rememberViewportOnlyLazyGridState
+import com.gallery.core.ui.util.WallpaperHelper
+import com.gallery.core.ui.util.WallpaperTarget
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private enum class AlbumSortOrder(val label: String) {
+    NEWEST_FIRST("Newest first"),
+    OLDEST_FIRST("Oldest first"),
+    NAME_ASC("Name (A–Z)"),
+    NAME_DESC("Name (Z–A)"),
+    LARGEST_FIRST("Largest first")
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -55,7 +78,12 @@ fun AlbumDetailScreen(
     onAddSelectedToCustomAlbum: (Long, List<MediaItem>) -> Unit = { _, _ -> },
     onCreateAndAddSelectedToCustomAlbum: (String, List<MediaItem>) -> Unit = { _, _ -> },
     onRemoveSelectedFromAlbum: (Long, List<MediaItem>) -> Unit = { _, _ -> },
-    onRenameAlbum: (Long, String) -> Unit = { _, _ -> },
+    onRenameAlbum: (Album, String) -> Unit = { _, _ -> },
+    onChangeCover: (Album, Uri) -> Unit = { _, _ -> },
+    onMoveToGroup: (Album, String) -> Unit = { _, _ -> },
+    onResetAlbumGroup: (Album) -> Unit = {},
+    existingGroupNames: List<String> = emptyList(),
+    currentGroupName: String? = null,
     onDeleteAlbum: (Long) -> Unit = {},
     onAddItemsToAlbum: (Long, List<MediaItem>) -> Unit = { _, _ -> },
     albums: List<Album> = emptyList(),
@@ -72,7 +100,9 @@ fun AlbumDetailScreen(
     getSavedScrollPosition: (String) -> GridScrollPosition = { GridScrollPosition() },
     onSaveScrollPosition: (String, Int, Int) -> Unit = { _, _, _ -> },
     columnCount: Int = 3,
-    onColumnCountChanged: (Int) -> Unit = {},
+    isSettingWallpaper: Boolean = false,
+    onSetWallpaper: (MediaItem.Photo, WallpaperTarget, (Boolean) -> Unit) -> Unit = { _, _, cb -> cb(false) },
+    onShowMessage: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -91,13 +121,32 @@ fun AlbumDetailScreen(
     }
 
     var selectedIds by remember { mutableStateOf(emptySet<Long>()) }
+    var sortOrder by remember(album.id) { mutableStateOf(AlbumSortOrder.NEWEST_FIRST) }
+    var localColumnCount by remember(album.id) { mutableIntStateOf(columnCount.coerceIn(2, 7)) }
     var showMoveToVaultDialog by remember { mutableStateOf(false) }
+    var showMoveAlbumToVaultDialog by remember { mutableStateOf(false) }
     var showMoveToAlbumDialog by remember { mutableStateOf(false) }
     var showAddToAlbumDialog by remember { mutableStateOf(false) }
     var showAddItemsSheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showChangeCoverDialog by remember { mutableStateOf(false) }
+    var showMoveToGroupDialog by remember { mutableStateOf(false) }
     var showDeleteAlbumDialog by remember { mutableStateOf(false) }
+    var showSortDialog by remember { mutableStateOf(false) }
+    var showGridColumnsDialog by remember { mutableStateOf(false) }
+    var showAlbumInfoSheet by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
+    var photoForWallpaper by remember { mutableStateOf<MediaItem.Photo?>(null) }
+
+    val sortedItems = remember(album.items, sortOrder) {
+        when (sortOrder) {
+            AlbumSortOrder.NEWEST_FIRST -> album.items.sortedByDescending { it.dateAdded }
+            AlbumSortOrder.OLDEST_FIRST -> album.items.sortedBy { it.dateAdded }
+            AlbumSortOrder.NAME_ASC -> album.items.sortedBy { it.name.lowercase(Locale.getDefault()) }
+            AlbumSortOrder.NAME_DESC -> album.items.sortedByDescending { it.name.lowercase(Locale.getDefault()) }
+            AlbumSortOrder.LARGEST_FIRST -> album.items.sortedByDescending { it.size }
+        }
+    }
 
     val isSelectionMode = selectedIds.isNotEmpty()
 
@@ -174,13 +223,13 @@ fun AlbumDetailScreen(
         onBack()
     }
 
-    val selectedItems = remember(selectedIds, album.items) {
-        album.items.filter { it.id in selectedIds }
+    val selectedItems = remember(selectedIds, sortedItems) {
+        sortedItems.filter { it.id in selectedIds }
     }
 
-    fun shareSelected() {
-        if (selectedItems.isEmpty()) return
-        val uris = ArrayList(selectedItems.map { it.uri })
+    fun shareItems(items: List<MediaItem>, chooserTitle: String) {
+        if (items.isEmpty()) return
+        val uris = ArrayList(items.map { it.uri })
         val shareIntent = Intent().apply {
             action = if (uris.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE
             if (uris.size == 1) {
@@ -188,12 +237,20 @@ fun AlbumDetailScreen(
             } else {
                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
             }
-            type = if (selectedItems.all { it is MediaItem.Photo }) "image/*"
-            else if (selectedItems.all { it is MediaItem.Video }) "video/*"
-            else "*/*"
+            type = when {
+                items.all { it is MediaItem.Photo } -> "image/*"
+                items.all { it is MediaItem.Video } -> "video/*"
+                else -> "*/*"
+            }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(shareIntent, "Share ${selectedItems.size} items"))
+        try {
+            context.startActivity(Intent.createChooser(shareIntent, chooserTitle))
+        } catch (_: ActivityNotFoundException) {
+            onShowMessage("No app available to share items")
+        } catch (_: Exception) {
+            onShowMessage("Too many items to share at once — select fewer items")
+        }
     }
 
     Scaffold(
@@ -219,12 +276,12 @@ fun AlbumDetailScreen(
                     },
                     actions = {
                         IconButton(onClick = {
-                            val allIds = album.items.map { it.id }.toSet()
+                            val allIds = sortedItems.map { it.id }.toSet()
                             selectedIds = if (selectedIds.containsAll(allIds)) emptySet() else allIds
                         }) {
                             Icon(Icons.Outlined.SelectAll, contentDescription = "Select all")
                         }
-                        IconButton(onClick = ::shareSelected) {
+                        IconButton(onClick = { shareItems(selectedItems, "Share ${selectedItems.size} items") }) {
                             Icon(Icons.Outlined.Share, contentDescription = "Share")
                         }
                         IconButton(onClick = {
@@ -295,6 +352,21 @@ fun AlbumDetailScreen(
                                         }
                                     )
                                 }
+                                if (selectedItems.size == 1) {
+                                    val singlePhoto = selectedItems.singleOrNull() as? MediaItem.Photo
+                                    if (singlePhoto != null) {
+                                        DropdownMenuItem(
+                                            text = { Text("Set as wallpaper") },
+                                            leadingIcon = {
+                                                Icon(Icons.Outlined.Wallpaper, contentDescription = null)
+                                            },
+                                            onClick = {
+                                                showSelectionMenu = false
+                                                photoForWallpaper = singlePhoto
+                                            }
+                                        )
+                                    }
+                                }
                                 DropdownMenuItem(
                                     text = { Text("Move to Secure Folder") },
                                     leadingIcon = {
@@ -322,7 +394,12 @@ fun AlbumDetailScreen(
                     },
                     title = {
                         Column {
-                            Text(album.name, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            Text(
+                                text = album.name,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             Text(
                                 text = "${album.itemCount} items${if (album.isCustom) " · Custom Album" else ""}",
                                 style = MaterialTheme.typography.labelSmall,
@@ -331,40 +408,137 @@ fun AlbumDetailScreen(
                         }
                     },
                     actions = {
-                        // Custom Album actions: Add Items, Rename, Delete
                         if (album.isCustom) {
                             IconButton(onClick = { showAddItemsSheet = true }) {
                                 Icon(Icons.Filled.AddPhotoAlternate, contentDescription = "Add Items to Album")
                             }
-                            Box {
-                                IconButton(onClick = { showMenu = true }) {
-                                    Icon(Icons.Outlined.MoreVert, contentDescription = "Album options")
-                                }
-                                DropdownMenu(
-                                    expanded = showMenu,
-                                    onDismissRequest = { showMenu = false },
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f))
-                                ) {
+                        }
+                        Box {
+                            IconButton(onClick = { showMenu = true }) {
+                                Icon(Icons.Outlined.MoreVert, contentDescription = "Album options")
+                            }
+                            DropdownMenu(
+                                expanded = showMenu,
+                                onDismissRequest = { showMenu = false },
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f))
+                            ) {
+                                // Section A — Selection & View
+                                if (album.items.isNotEmpty()) {
                                     DropdownMenuItem(
-                                        text = { Text("Add Items") },
-                                        leadingIcon = { Icon(Icons.Outlined.Add, null) },
+                                        text = { Text("Select all") },
+                                        leadingIcon = { Icon(Icons.Outlined.SelectAll, null) },
                                         onClick = {
                                             showMenu = false
-                                            showAddItemsSheet = true
+                                            selectedIds = sortedItems.map { it.id }.toSet()
                                         }
                                     )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("Sort by") },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Sort, null) },
+                                    onClick = {
+                                        showMenu = false
+                                        showSortDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Grid columns") },
+                                    leadingIcon = { Icon(Icons.Outlined.GridView, null) },
+                                    onClick = {
+                                        showMenu = false
+                                        showGridColumnsDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Album info") },
+                                    leadingIcon = { Icon(Icons.Outlined.Info, null) },
+                                    onClick = {
+                                        showMenu = false
+                                        showAlbumInfoSheet = true
+                                    }
+                                )
+
+                                // Section B — Organize & Customize
+                                if (!album.isSmartAlbum) {
+                                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                    if (album.isCustom) {
+                                        DropdownMenuItem(
+                                            text = { Text("Add items") },
+                                            leadingIcon = { Icon(Icons.Outlined.Add, null) },
+                                            onClick = {
+                                                showMenu = false
+                                                showAddItemsSheet = true
+                                            }
+                                        )
+                                    }
                                     DropdownMenuItem(
-                                        text = { Text("Rename Album") },
+                                        text = { Text("Rename album") },
                                         leadingIcon = { Icon(Icons.Outlined.Edit, null) },
                                         onClick = {
                                             showMenu = false
                                             showRenameDialog = true
                                         }
                                     )
+                                    if (album.items.isNotEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text("Change cover image") },
+                                            leadingIcon = { Icon(Icons.Outlined.Image, null) },
+                                            onClick = {
+                                                showMenu = false
+                                                showChangeCoverDialog = true
+                                            }
+                                        )
+                                    }
                                     DropdownMenuItem(
-                                        text = { Text("Delete Album") },
-                                        leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                                        text = { Text("Move to group") },
+                                        leadingIcon = { Icon(Icons.AutoMirrored.Outlined.DriveFileMove, null) },
+                                        onClick = {
+                                            showMenu = false
+                                            showMoveToGroupDialog = true
+                                        }
+                                    )
+                                }
+
+                                // Section C — Share, Secure & Delete
+                                if (album.items.isNotEmpty() || !album.isSmartAlbum) {
+                                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                }
+                                if (album.items.isNotEmpty()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Share album") },
+                                        leadingIcon = { Icon(Icons.Outlined.Share, null) },
+                                        onClick = {
+                                            showMenu = false
+                                            shareItems(sortedItems, "Share \"${album.name}\"")
+                                        }
+                                    )
+                                }
+                                if (!album.isSmartAlbum && album.items.isNotEmpty()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Move to Secure Folder") },
+                                        leadingIcon = { Icon(Icons.Outlined.Lock, null) },
+                                        onClick = {
+                                            showMenu = false
+                                            showMoveAlbumToVaultDialog = true
+                                        }
+                                    )
+                                }
+                                if (!album.isSmartAlbum) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "Delete album",
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Delete,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                        },
                                         onClick = {
                                             showMenu = false
                                             showDeleteAlbumDialog = true
@@ -394,8 +568,8 @@ fun AlbumDetailScreen(
                 )
             } else {
                 AnimatedPinchGridContainer(
-                    currentColumns = columnCount,
-                    onColumnsChanged = onColumnCountChanged,
+                    currentColumns = localColumnCount,
+                    onColumnsChanged = { localColumnCount = it.coerceIn(2, 7) },
                     minColumns = 2,
                     maxColumns = 7,
                     gridState = gridState,
@@ -426,7 +600,7 @@ fun AlbumDetailScreen(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(album.items, key = { it.id }) { mediaItem ->
+                        items(sortedItems, key = { it.id }) { mediaItem ->
                             MediaThumbnail(
                                 item = mediaItem,
                                 onClick = {
@@ -455,6 +629,40 @@ fun AlbumDetailScreen(
     }
 
     // Move to Vault Dialog
+    // Set as Wallpaper Dialog (Album Selection)
+    photoForWallpaper?.let { photo ->
+        SetWallpaperDialog(
+            imageUri = photo.uri,
+            isApplying = isSettingWallpaper,
+            onDismiss = { photoForWallpaper = null },
+            onSelectTarget = { target ->
+                onSetWallpaper(photo, target) { success ->
+                    photoForWallpaper = null
+                    if (success) {
+                        selectedIds = emptySet()
+                    }
+                }
+            },
+            onOpenSystemPicker = {
+                photoForWallpaper = null
+                val intent = WallpaperHelper.createSystemWallpaperPickerIntent(
+                    context = context,
+                    imageUri = photo.uri,
+                    mimeType = photo.mimeType
+                )
+                if (intent != null) {
+                    try {
+                        context.startActivity(intent)
+                    } catch (_: ActivityNotFoundException) {
+                        onShowMessage("No system wallpaper picker available")
+                    }
+                } else {
+                    onShowMessage("No system wallpaper picker available")
+                }
+            }
+        )
+    }
+
     if (showMoveToVaultDialog) {
         MoveToVaultAlbumDialog(
             itemCount = selectedIds.size,
@@ -502,7 +710,7 @@ fun AlbumDetailScreen(
         )
     }
 
-    // Rename Custom Album Dialog
+    // Rename Album Dialog (Custom & Device albums)
     if (showRenameDialog) {
         CreateAlbumDialog(
             title = "Rename Album",
@@ -511,12 +719,55 @@ fun AlbumDetailScreen(
             onDismissRequest = { showRenameDialog = false },
             onConfirm = { newName ->
                 showRenameDialog = false
-                onRenameAlbum(album.id, newName)
+                onRenameAlbum(album, newName)
             }
         )
     }
 
-    // Delete Custom Album Dialog
+    // Change Album Cover Dialog
+    if (showChangeCoverDialog) {
+        ChangeAlbumCoverDialog(
+            album = album,
+            onDismissRequest = { showChangeCoverDialog = false },
+            onSelectCover = { uri ->
+                showChangeCoverDialog = false
+                onChangeCover(album, uri)
+            }
+        )
+    }
+
+    // Move to Group Dialog
+    if (showMoveToGroupDialog) {
+        MoveToGroupDialog(
+            album = album,
+            existingGroups = existingGroupNames,
+            currentGroupName = currentGroupName,
+            onDismissRequest = { showMoveToGroupDialog = false },
+            onSelectGroup = { groupName ->
+                showMoveToGroupDialog = false
+                onMoveToGroup(album, groupName)
+            },
+            onResetToDefault = {
+                showMoveToGroupDialog = false
+                onResetAlbumGroup(album)
+            }
+        )
+    }
+
+    // Move Entire Album to Secure Folder Dialog
+    if (showMoveAlbumToVaultDialog) {
+        MoveAlbumToVaultDialog(
+            selectedAlbums = listOf(album),
+            existingVaultAlbums = vaultAlbums,
+            onDismiss = { showMoveAlbumToVaultDialog = false },
+            onConfirm = { _, targetVaultAlbum ->
+                showMoveAlbumToVaultDialog = false
+                onMoveItemsToVault(album.items, targetVaultAlbum)
+            }
+        )
+    }
+
+    // Delete Album Dialog (type-aware)
     if (showDeleteAlbumDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteAlbumDialog = false },
@@ -524,12 +775,24 @@ fun AlbumDetailScreen(
             tonalElevation = 6.dp,
             icon = { Icon(Icons.Outlined.Delete, null, tint = MaterialTheme.colorScheme.error) },
             title = { Text("Delete Album?") },
-            text = { Text("\"${album.name}\" will be deleted. Photos and videos in this album will NOT be deleted from your device.") },
+            text = {
+                Text(
+                    if (album.isCustom) {
+                        "\"${album.name}\" will be deleted. Photos and videos inside will NOT be deleted from your device."
+                    } else {
+                        "All ${album.itemCount} item(s) in \"${album.name}\" will be moved to the Recycle Bin."
+                    }
+                )
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showDeleteAlbumDialog = false
-                        onDeleteAlbum(album.id)
+                        if (album.isCustom) {
+                            onDeleteAlbum(album.id)
+                        } else {
+                            onDeleteItemsToRecycleBin(album.items)
+                        }
                         onBack()
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
@@ -543,6 +806,158 @@ fun AlbumDetailScreen(
                 }
             }
         )
+    }
+
+    // Sort By Dialog
+    if (showSortDialog) {
+        AlertDialog(
+            onDismissRequest = { showSortDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 6.dp,
+            icon = { Icon(Icons.AutoMirrored.Outlined.Sort, null, tint = MaterialTheme.colorScheme.primary) },
+            title = { Text("Sort by") },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    AlbumSortOrder.entries.forEach { order ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    sortOrder = order
+                                    showSortDialog = false
+                                }
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = sortOrder == order,
+                                onClick = {
+                                    sortOrder = order
+                                    showSortDialog = false
+                                }
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = order.label,
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showSortDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // Grid Columns Dialog
+    if (showGridColumnsDialog) {
+        AlertDialog(
+            onDismissRequest = { showGridColumnsDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 6.dp,
+            icon = { Icon(Icons.Outlined.GridView, null, tint = MaterialTheme.colorScheme.primary) },
+            title = { Text("Grid columns") },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    listOf(2, 3, 4, 5).forEach { cols ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    localColumnCount = cols
+                                    showGridColumnsDialog = false
+                                }
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = localColumnCount == cols,
+                                onClick = {
+                                    localColumnCount = cols
+                                    showGridColumnsDialog = false
+                                }
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "$cols columns",
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showGridColumnsDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // Album Info Bottom Sheet
+    if (showAlbumInfoSheet) {
+        val photoCount = remember(album.items) { album.items.count { it is MediaItem.Photo } }
+        val videoCount = remember(album.items) { album.items.count { it is MediaItem.Video } }
+        val totalBytes = remember(album.items) { album.items.sumOf { it.size } }
+        val dateRangeText = remember(album.items) {
+            val minSec = album.items.minOfOrNull { it.dateAdded }
+            val maxSec = album.items.maxOfOrNull { it.dateAdded }
+            if (minSec != null && maxSec != null) {
+                val fmt = SimpleDateFormat("MMM d, yyyy", Locale.getDefault())
+                val startStr = fmt.format(Date(minSec * 1000L))
+                val endStr = fmt.format(Date(maxSec * 1000L))
+                if (startStr == endStr) startStr else "$startStr → $endStr"
+            } else {
+                "—"
+            }
+        }
+        val folderPath = remember(album) {
+            if (!album.isCustom && !album.isSmartAlbum) {
+                album.items.firstNotNullOfOrNull { it.filePath }?.let { File(it).parent }
+            } else null
+        }
+        val albumTypeLabel = when {
+            album.isSmartAlbum -> "Smart Album"
+            album.isCustom -> "Custom Album"
+            else -> "Device Folder"
+        }
+
+        ModalBottomSheet(
+            onDismissRequest = { showAlbumInfoSheet = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = album.name,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                AlbumInfoRow(label = "Type", value = albumTypeLabel)
+                AlbumInfoRow(
+                    label = "Items",
+                    value = "${album.items.size} total ($photoCount photos, $videoCount videos)"
+                )
+                AlbumInfoRow(label = "Total size", value = formatAlbumBytes(totalBytes))
+                AlbumInfoRow(label = "Date range", value = dateRangeText)
+                if (!folderPath.isNullOrBlank()) {
+                    AlbumInfoRow(label = "Folder path", value = folderPath)
+                }
+            }
+        }
     }
 
     // Add Items to Custom Album Multi-Select Sheet
@@ -637,4 +1052,30 @@ fun AlbumDetailScreen(
             }
         }
     }
+}
+
+@Composable
+private fun AlbumInfoRow(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+private fun formatAlbumBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(Locale.getDefault(), "%.1f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return String.format(Locale.getDefault(), "%.1f MB", mb)
+    val gb = mb / 1024.0
+    return String.format(Locale.getDefault(), "%.2f GB", gb)
 }

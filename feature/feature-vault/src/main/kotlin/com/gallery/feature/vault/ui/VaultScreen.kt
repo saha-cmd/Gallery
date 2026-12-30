@@ -1,11 +1,15 @@
 package com.gallery.feature.vault.ui
 
+import android.app.Activity
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -94,6 +98,7 @@ import com.gallery.core.ui.components.AnimatedPinchGridContainer
 import com.gallery.core.ui.components.DuplicateAnalyzerSheet
 import com.gallery.core.ui.components.EmptyStateView
 import com.gallery.core.ui.components.GridScrollPosition
+import com.gallery.core.ui.components.MoveToAlbumDialog
 import com.gallery.core.ui.components.SwipeToDismissBox
 import com.gallery.core.ui.components.VaultInfoBottomSheet
 import com.gallery.core.ui.components.VerticalFastScrollbar
@@ -118,6 +123,7 @@ fun VaultScreen(
     viewModel: VaultViewModel = hiltViewModel()
 ) {
     val vaultState by viewModel.vaultState.collectAsStateWithLifecycle()
+    val galleryAlbums by viewModel.galleryAlbums.collectAsStateWithLifecycle()
     val authState by viewModel.authState.collectAsStateWithLifecycle()
     val vaultDuplicateScanState by viewModel.vaultDuplicateScanState.collectAsStateWithLifecycle()
     val gridColumns by viewModel.gridColumns.collectAsStateWithLifecycle()
@@ -130,6 +136,19 @@ fun VaultScreen(
     var showChangePinDialog by remember { mutableStateOf(false) }
     var showBiometricInfoDialog by remember { mutableStateOf(false) }
     var showDuplicateAnalyzerSheet by remember { mutableStateOf(false) }
+
+    val restoreMovePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onRestoreMovePermissionResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(vaultState.pendingRestoreMoveIntentSender) {
+        val sender = vaultState.pendingRestoreMoveIntentSender
+        if (sender != null) {
+            restoreMovePermissionLauncher.launch(IntentSenderRequest.Builder(sender).build())
+        }
+    }
 
     // Auto-lock vault on background or when auth state resets to idle/unauthenticated
     LaunchedEffect(authState) {
@@ -212,7 +231,7 @@ fun VaultScreen(
                                 )
                             }
                             IconButton(
-                                onClick = viewModel::restoreSelectedItems,
+                                onClick = { viewModel.requestRestoreItems(vaultState.selectedItems) },
                                 enabled = vaultState.selectedItemIds.isNotEmpty()
                             ) {
                                 Icon(
@@ -256,6 +275,14 @@ fun VaultScreen(
                             }
                         },
                         actions = {
+                            if (inAlbum && displayedItems.isNotEmpty() && !vaultState.isLocked) {
+                                IconButton(onClick = { viewModel.requestRestoreItems(displayedItems) }) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.LockOpen,
+                                        contentDescription = "Take Out Entire Album"
+                                    )
+                                }
+                            }
                             if (!vaultState.isLocked && !vaultState.isSelectionMode) {
                                 IconButton(onClick = {
                                     viewModel.startVaultDuplicateScan()
@@ -426,7 +453,7 @@ fun VaultScreen(
                                             }
                                         },
                                         onInfo = { itemInfoToShow = vaultItem },
-                                        onRestore = { viewModel.restoreItemToGallery(vaultItem) },
+                                        onRestore = { viewModel.requestRestoreItems(listOf(vaultItem)) },
                                         onDelete = { itemToDelete = vaultItem }
                                     )
                                 }
@@ -536,7 +563,7 @@ fun VaultScreen(
                                                     }
                                                 },
                                                 onInfo = { itemInfoToShow = vaultItem },
-                                                onRestore = { viewModel.restoreItemToGallery(vaultItem) },
+                                                onRestore = { viewModel.requestRestoreItems(listOf(vaultItem)) },
                                                 onDelete = { itemToDelete = vaultItem }
                                             )
                                         }
@@ -599,6 +626,9 @@ fun VaultScreen(
                                                     onClick = {
                                                         viewModel.saveGridScrollPosition("vault_albums", albumsGridState.firstVisibleItemIndex, albumsGridState.firstVisibleItemScrollOffset)
                                                         viewModel.openAlbum(album.name)
+                                                    },
+                                                    onRestoreAlbum = {
+                                                        viewModel.requestRestoreItems(album.items)
                                                     }
                                                 )
                                             }
@@ -624,7 +654,7 @@ fun VaultScreen(
                     isPreparing = vaultState.isPreparingViewer,
                     onPageChanged = { index -> viewModel.prepareViewingFiles(displayedItems, index) },
                     onClose = viewModel::closeViewer,
-                    onRestore = { item -> viewModel.restoreItemToGallery(item) },
+                    onRestore = { item -> viewModel.requestRestoreItems(listOf(item)) },
                     onEdit = { file, isVideo ->
                         viewModel.setLaunchingEditor(true)
                         onEditItem(Uri.fromFile(file).toString(), isVideo)
@@ -645,6 +675,46 @@ fun VaultScreen(
                 ) { Text(msg) }
             }
         }
+    }
+
+    if (vaultState.showRestoreToAlbumDialog && vaultState.pendingRestoreItems.isNotEmpty()) {
+        val count = vaultState.pendingRestoreItems.size
+        MoveToAlbumDialog(
+            itemCount = count,
+            albums = galleryAlbums,
+            onDismiss = viewModel::dismissRestoreDialog,
+            titleOverride = if (count > 1) "Move $count items to Gallery Album" else "Move to Gallery Album",
+            subtitleOverride = "Choose an existing Gallery album or create a new one:",
+            showDuplicateToggle = true,
+            onConfirmWithOptions = { targetAlbum, newAlbumName, avoidDuplicates ->
+                viewModel.confirmRestoreToAlbum(targetAlbum, newAlbumName, avoidDuplicates)
+            }
+        )
+    }
+
+    if (vaultState.isRestoring) {
+        val total = vaultState.restoreProgressTotal.coerceAtLeast(1)
+        val current = vaultState.restoreProgressCurrent.coerceIn(0, total)
+        AlertDialog(
+            onDismissRequest = {},
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 6.dp,
+            icon = { Icon(Icons.Outlined.LockOpen, null, tint = MaterialTheme.colorScheme.primary) },
+            title = { Text("Moving to '${vaultState.restoreTargetAlbumName}'") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "Moving $current / $total to '${vaultState.restoreTargetAlbumName}'...",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    LinearProgressIndicator(
+                        progress = { current.toFloat() / total.toFloat() },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {}
+        )
     }
 
     // Delete confirmation dialog
@@ -812,6 +882,10 @@ fun VaultScreen(
     }
 
     if (showDuplicateAnalyzerSheet) {
+        BackHandler {
+            showDuplicateAnalyzerSheet = false
+            viewModel.clearVaultDuplicateScan()
+        }
         DuplicateAnalyzerSheet(
             isScanning = vaultDuplicateScanState.isScanning,
             scannedCount = vaultDuplicateScanState.scannedCount,
@@ -904,11 +978,13 @@ private fun VaultAlbumCard(
     coverFile: File? = null,
     coverBytes: ByteArray? = null,
     onClick: () -> Unit,
+    onRestoreAlbum: () -> Unit = {},
     isScrolling: Boolean = false,
     onRequestPreview: (VaultItem) -> Unit = {},
     onReleasePreview: (VaultItem) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    var showMenu by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val coverItem = album.coverItem
     val cacheKey = "vault_thumb_${coverItem?.id ?: album.name}"
@@ -992,18 +1068,52 @@ private fun VaultAlbumCard(
                     )
                 }
             }
-            Column(modifier = Modifier.padding(10.dp)) {
-                Text(
-                    text = album.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1
-                )
-                Text(
-                    text = "${album.items.size} items",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, top = 8.dp, bottom = 8.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = album.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = "${album.items.size} items",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Box {
+                    IconButton(
+                        onClick = { showMenu = true },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.MoreVert,
+                            contentDescription = "Album options",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showMenu,
+                        onDismissRequest = { showMenu = false },
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f))
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Take Out Entire Album") },
+                            leadingIcon = { Icon(Icons.Outlined.LockOpen, null) },
+                            onClick = {
+                                showMenu = false
+                                onRestoreAlbum()
+                            }
+                        )
+                    }
+                }
             }
         }
     }

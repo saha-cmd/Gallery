@@ -70,6 +70,8 @@ fun SettingsScreen(
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val hasAllFilesAccess by viewModel.hasAllFilesAccess.collectAsStateWithLifecycle()
     val mergeAlbums by viewModel.mergeAlbums.collectAsStateWithLifecycle()
+    val syncFavoritesWithSystem by viewModel.syncFavoritesWithSystem.collectAsStateWithLifecycle()
+    val favoriteSyncMessage by viewModel.favoriteSyncMessage.collectAsStateWithLifecycle()
     val selectEssentialAlbums by viewModel.selectEssentialAlbums.collectAsStateWithLifecycle()
     val essentialAlbumNames by viewModel.essentialAlbumNames.collectAsStateWithLifecycle()
     val deviceAlbums by viewModel.deviceAlbums.collectAsStateWithLifecycle()
@@ -89,9 +91,17 @@ fun SettingsScreen(
         }
     }
 
+    LaunchedEffect(favoriteSyncMessage) {
+        favoriteSyncMessage?.let { msg ->
+            snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
+            viewModel.clearFavoriteSyncMessage()
+        }
+    }
+
     var showChooseAlbumsSheet by remember { mutableStateOf(false) }
     var showPermissionsSheet by remember { mutableStateOf(false) }
     var showPrivacyPolicySheet by remember { mutableStateOf(false) }
+    var showDefaultGalleryDialog by remember { mutableStateOf(false) }
     var showAboutGallerySheet by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
@@ -387,6 +397,82 @@ fun SettingsScreen(
                             checked = mergeAlbums,
                             onCheckedChange = { viewModel.setMergeAlbums(it) }
                         )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    // Sync Favorites with System (Android 11+)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val isApi30Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = isApi30Plus) {
+                                    viewModel.setSyncFavoritesWithSystem(!syncFavoritesWithSystem)
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.FavoriteBorder,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+
+                            Spacer(Modifier.width(16.dp))
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Sync Favorites with System",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = if (isApi30Plus)
+                                        "Two-way sync starred items with MediaStore so other apps see your Favorites too"
+                                    else
+                                        "Requires Android 11+ (API 30+) to sync IS_FAVORITE with MediaStore",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    lineHeight = 18.sp
+                                )
+                            }
+
+                            Spacer(Modifier.width(12.dp))
+
+                            Switch(
+                                checked = syncFavoritesWithSystem && isApi30Plus,
+                                enabled = isApi30Plus,
+                                onCheckedChange = { viewModel.setSyncFavoritesWithSystem(it) }
+                            )
+                        }
+
+                        if (isApi30Plus && syncFavoritesWithSystem) {
+                            OutlinedButton(
+                                onClick = { viewModel.syncFavoritesNow() },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Sync,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Sync Now")
+                            }
+                        }
                     }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -732,6 +818,17 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
+                    // System Integration → Default Gallery Setup
+                    ActionShortcutRow(
+                        icon = Icons.Outlined.AppSettingsAlt,
+                        title = "Default Gallery Setup",
+                        subtitle = "Use this app as your default photo/video viewer and browse Favorites & Custom Albums from other apps.",
+                        buttonText = "Setup Guide",
+                        onClick = { showDefaultGalleryDialog = true }
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
                     // Privacy → Privacy Policy
                     ActionShortcutRow(
                         icon = Icons.Outlined.Policy,
@@ -910,6 +1007,62 @@ fun SettingsScreen(
                 }
             },
             onDismiss = { showPermissionsSheet = false }
+        )
+    }
+
+    if (showDefaultGalleryDialog) {
+        AlertDialog(
+            onDismissRequest = { showDefaultGalleryDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 6.dp,
+            icon = {
+                Icon(
+                    imageVector = Icons.Outlined.AppSettingsAlt,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = { Text("Default Gallery Setup", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "1. Tap Open App Info below (or open your built-in gallery app's App Info) to clear existing defaults under 'Set as default'.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "2. Open any image from My Files and pick Gallery → Always.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "3. For apps using the locked system Photo Picker, use Browse → Gallery (via DocumentsProvider) or Share straight from this app.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDefaultGalleryDialog = false
+                        try {
+                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.parse("package:${context.packageName}")
+                            }
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
+                        }
+                    }
+                ) {
+                    Text("Open App Info")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDefaultGalleryDialog = false }) {
+                    Text("Close")
+                }
+            }
         )
     }
 

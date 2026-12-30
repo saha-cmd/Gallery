@@ -52,6 +52,8 @@ import com.gallery.core.domain.usecase.RenameUserAlbumGroupUseCase
 import com.gallery.core.domain.usecase.SetAlbumGroupUseCase
 import com.gallery.core.domain.usecase.SetDefaultGridColumnsUseCase
 import com.gallery.core.domain.usecase.ToggleFavoriteUseCase
+import com.gallery.core.ui.util.WallpaperHelper
+import com.gallery.core.ui.util.WallpaperTarget
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -136,7 +138,8 @@ data class GalleryUiState(
     val pendingMoveItems: List<MediaItem>? = null,
     val pendingTargetAlbum: Album? = null,
     val pendingNewAlbumName: String? = null,
-    val pendingSourceAlbumId: Long? = null
+    val pendingSourceAlbumId: Long? = null,
+    val isSettingWallpaper: Boolean = false
 ) {
     val isSelectionMode: Boolean
         get() = selectedItemIds.isNotEmpty()
@@ -248,6 +251,7 @@ class GalleryViewModel @Inject constructor(
     }
     val selectedTab = MutableStateFlow(GalleryTab.TIMELINE)
     val selectedAlbum = MutableStateFlow<Album?>(null)
+    private var pendingRenamedAlbumNewName: String? = null
     val isGroupedView = MutableStateFlow(true)
     val collapsedGroups = MutableStateFlow<Set<String>>(emptySet())
 
@@ -364,9 +368,20 @@ class GalleryViewModel @Inject constructor(
                     // Keep selectedAlbum in sync with updated album items
                     selectedAlbum.value?.let { currentOpen ->
                         val updated = data.albums.find { it.id == currentOpen.id }
+                            ?: pendingRenamedAlbumNewName?.let { targetName ->
+                                data.albums.find {
+                                    !it.isCustom && !it.isSmartAlbum &&
+                                        it.name.equals(targetName, ignoreCase = true)
+                                }
+                            }
                         if (updated != null && updated.itemCount > 0) {
                             selectedAlbum.value = updated
-                        } else {
+                            if (pendingRenamedAlbumNewName != null &&
+                                updated.name.equals(pendingRenamedAlbumNewName, ignoreCase = true)
+                            ) {
+                                pendingRenamedAlbumNewName = null
+                            }
+                        } else if (pendingRenamedAlbumNewName == null) {
                             closeAlbum()
                         }
                     }
@@ -753,17 +768,29 @@ class GalleryViewModel @Inject constructor(
                     error = "Cover image updated for \"${album.name}\""
                 )
             }
+            selectedAlbum.update { current ->
+                if (current?.id == album.id) current.copy(coverUri = coverUri) else current
+            }
             clearAlbumSelection()
         }
     }
 
     fun renameAlbum(album: Album, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        if (!album.isCustom && !album.isSmartAlbum && selectedAlbum.value?.id == album.id) {
+            pendingRenamedAlbumNewName = trimmed
+        }
         viewModelScope.launch {
-            val result = mediaRepository.renameAlbum(album, newName)
+            val result = mediaRepository.renameAlbum(album, trimmed)
             if (result.isSuccess) {
-                _uiState.update { it.copy(error = "Album renamed to '$newName'") }
+                selectedAlbum.update { current ->
+                    if (current?.id == album.id) current.copy(name = trimmed) else current
+                }
+                _uiState.update { it.copy(error = "Album renamed to '$trimmed'") }
                 clearAlbumSelection()
             } else {
+                pendingRenamedAlbumNewName = null
                 val exception = result.exceptionOrNull()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && exception is RecoverableSecurityException) {
                     _uiState.update { it.copy(pendingDeleteIntentSender = exception.userAction.actionIntent.intentSender) }
@@ -864,6 +891,34 @@ class GalleryViewModel @Inject constructor(
 
     fun showMessage(message: String) {
         _uiState.update { it.copy(error = message) }
+    }
+
+    fun setWallpaper(
+        item: MediaItem.Photo,
+        target: WallpaperTarget,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        if (_uiState.value.isSettingWallpaper) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSettingWallpaper = true) }
+            val result = WallpaperHelper.setWallpaper(context, item.uri, target)
+            _uiState.update { state ->
+                val message = result.fold(
+                    onSuccess = {
+                        when (target) {
+                            WallpaperTarget.HOME_SCREEN -> "Home screen wallpaper updated"
+                            WallpaperTarget.LOCK_SCREEN -> "Lock screen wallpaper updated"
+                            WallpaperTarget.BOTH -> "Home & lock screen wallpaper updated"
+                        }
+                    },
+                    onFailure = { error ->
+                        "Failed to set wallpaper: ${error.message ?: "Unknown error"}"
+                    }
+                )
+                state.copy(isSettingWallpaper = false, error = message)
+            }
+            onComplete(result.isSuccess)
+        }
     }
 
     fun deleteSelectedItems() {
