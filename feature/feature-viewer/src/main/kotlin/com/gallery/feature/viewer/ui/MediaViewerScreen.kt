@@ -249,6 +249,19 @@ fun MediaViewerScreen(
         }
     }
 
+    // System favorite consent launcher (Android 11+)
+    val favoriteConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onFavoriteConsentResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(uiState.pendingFavoriteIntentSender) {
+        uiState.pendingFavoriteIntentSender?.let { sender ->
+            favoriteConsentLauncher.launch(IntentSenderRequest.Builder(sender).build())
+        }
+    }
+
     // If item was moved out of the current album and the album is now empty, return to gallery
     LaunchedEffect(uiState.itemMovedOut) {
         if (uiState.itemMovedOut) {

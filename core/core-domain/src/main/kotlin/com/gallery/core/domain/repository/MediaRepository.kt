@@ -1,6 +1,8 @@
 package com.gallery.core.domain.repository
 
+import android.net.Uri
 import com.gallery.core.domain.model.Album
+import com.gallery.core.domain.model.FavoriteSyncResult
 import com.gallery.core.domain.model.MediaItem
 import com.gallery.core.domain.model.MoveAlbumResult
 import com.gallery.core.domain.model.RenameMediaResult
@@ -24,6 +26,10 @@ interface MediaRepository {
     suspend fun toggleFavorite(mediaId: Long): Boolean
     suspend fun setFavorites(mediaIds: List<Long>, isFavorite: Boolean)
     suspend fun syncFavoritesWithSystemNow(): Result<Int>
+    suspend fun toggleFavoriteAndSync(mediaId: Long): FavoriteSyncResult
+    suspend fun setFavoritesAndSync(mediaIds: List<Long>, isFavorite: Boolean): FavoriteSyncResult
+    suspend fun onSystemFavoriteConsentResult(targetUris: List<Uri>, isFavorite: Boolean, granted: Boolean)
+    suspend fun reconcileFavoritesTwoWay(forceFullMerge: Boolean = false): FavoriteSyncResult
 
     // Custom Albums
     suspend fun createCustomAlbum(name: String, mediaIds: List<Long> = emptyList()): Long

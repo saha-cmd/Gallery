@@ -2,10 +2,13 @@ package com.gallery.feature.gallery.viewmodel
 
 import android.Manifest
 import android.content.Context
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import android.view.Display
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
@@ -14,6 +17,7 @@ import androidx.lifecycle.viewModelScope
 import com.gallery.core.domain.model.Album
 import com.gallery.core.domain.model.AppUpdateInfo
 import com.gallery.core.domain.model.AppUpdateState
+import com.gallery.core.domain.model.FavoriteSyncResult
 import com.gallery.core.domain.model.ThemeMode
 import com.gallery.core.domain.repository.AppUpdateRepository
 import com.gallery.core.domain.repository.MediaRepository
@@ -104,10 +108,18 @@ class SettingsViewModel @Inject constructor(
 
     val syncFavoritesWithSystem: StateFlow<Boolean> = settingsRepository.settings
         .map { it.syncFavoritesWithSystem }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
 
     private val _favoriteSyncMessage = MutableStateFlow<String?>(null)
     val favoriteSyncMessage: StateFlow<String?> = _favoriteSyncMessage.asStateFlow()
+
+    private val _pendingFavoriteIntentSender = MutableStateFlow<IntentSender?>(null)
+    val pendingFavoriteIntentSender: StateFlow<IntentSender?> = _pendingFavoriteIntentSender.asStateFlow()
+    private var pendingFavoriteUris: List<Uri> = emptyList()
+    private var pendingFavoriteState: Boolean = false
+
+    private val _canManageMedia = MutableStateFlow(checkCanManageMedia())
+    val canManageMedia: StateFlow<Boolean> = _canManageMedia.asStateFlow()
 
     val selectEssentialAlbums: StateFlow<Boolean> = settingsRepository.settings
         .map { it.selectEssentialAlbums }
@@ -211,14 +223,40 @@ class SettingsViewModel @Inject constructor(
 
     fun syncFavoritesNow() {
         viewModelScope.launch {
-            val result = mediaRepository.syncFavoritesWithSystemNow()
-            _favoriteSyncMessage.value = result.fold(
-                onSuccess = { count ->
-                    if (count > 0) "Synced $count favorite item(s) with system"
-                    else "Favorites are already up to date"
-                },
-                onFailure = { e -> e.message ?: "Unable to sync favorites" }
-            )
+            when (val res = mediaRepository.reconcileFavoritesTwoWay(forceFullMerge = true)) {
+                is FavoriteSyncResult.Synced -> {
+                    val msg = if (res.pushedToSystem == 0 && res.pulledFromSystem == 0 && res.removedFromApp == 0) {
+                        "Favorites are already up to date"
+                    } else {
+                        "Synced: ${res.pushedToSystem} added to Samsung, ${res.pulledFromSystem} added from Samsung"
+                    }
+                    _favoriteSyncMessage.value = msg
+                }
+                is FavoriteSyncResult.NeedsUserConsent -> {
+                    pendingFavoriteUris = res.targetUris
+                    pendingFavoriteState = res.isFavorite
+                    _pendingFavoriteIntentSender.value = res.intentSender
+                }
+                is FavoriteSyncResult.UnsupportedOrDisabled -> {
+                    _favoriteSyncMessage.value = res.reason
+                }
+                is FavoriteSyncResult.Failed -> {
+                    _favoriteSyncMessage.value = res.message
+                }
+            }
+        }
+    }
+
+    fun onFavoriteConsentResult(granted: Boolean) {
+        val uris = pendingFavoriteUris
+        val state = pendingFavoriteState
+        _pendingFavoriteIntentSender.value = null
+        pendingFavoriteUris = emptyList()
+        viewModelScope.launch {
+            mediaRepository.onSystemFavoriteConsentResult(uris, state, granted)
+            if (granted) {
+                _favoriteSyncMessage.value = "Synced ${uris.size} item(s) with built-in Gallery"
+            }
         }
     }
 
@@ -259,7 +297,16 @@ class SettingsViewModel @Inject constructor(
 
     fun refreshStoragePermission() {
         _hasAllFilesAccess.value = checkAllFilesAccess()
+        _canManageMedia.value = checkCanManageMedia()
         _permissionsStatus.value = checkPermissionsStatus()
+    }
+
+    private fun checkCanManageMedia(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaStore.canManageMedia(context)
+        } else {
+            checkAllFilesAccess()
+        }
     }
 
     private fun checkPermissionsStatus(): PermissionsLiveStatus {

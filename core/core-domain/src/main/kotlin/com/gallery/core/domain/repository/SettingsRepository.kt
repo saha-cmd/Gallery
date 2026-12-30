@@ -21,6 +21,8 @@ interface SettingsRepository {
     suspend fun setThemeMode(mode: ThemeMode)
     suspend fun setMergeAlbums(enabled: Boolean)
     suspend fun setSyncFavoritesWithSystem(enabled: Boolean)
+    suspend fun setHasCompletedInitialFavoriteMerge(completed: Boolean)
+    suspend fun setLastSyncedSystemFavoriteIds(ids: Set<Long>)
     suspend fun setSelectEssentialAlbums(enabled: Boolean)
     suspend fun setEssentialAlbumNames(names: Set<String>)
     suspend fun toggleEssentialAlbum(albumName: String)

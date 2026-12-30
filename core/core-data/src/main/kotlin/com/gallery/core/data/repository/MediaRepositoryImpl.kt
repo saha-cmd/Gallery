@@ -26,6 +26,7 @@ import com.gallery.core.data.db.FavoriteItemEntity
 import com.gallery.core.data.db.RecycleBinDao
 import com.gallery.core.data.db.VaultDao
 import com.gallery.core.domain.model.Album
+import com.gallery.core.domain.model.FavoriteSyncResult
 import com.gallery.core.domain.model.MediaItem
 import com.gallery.core.domain.model.MoveAlbumResult
 import com.gallery.core.domain.model.RenameMediaResult
@@ -54,6 +55,8 @@ import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
@@ -92,6 +95,10 @@ class MediaRepositoryImpl @Inject constructor(
     override fun unhideMediaIds(ids: Collection<Long>) = Companion.unhideMediaIds(ids)
 
     private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val favoriteSyncMutex = Mutex()
+    @Volatile
+    private var inFlightOutgoingFavoriteSync = false
+    private var favoriteReconcileJob: Job? = null
 
     private val mediaStoreFlow: Flow<List<MediaItem>> = callbackFlow {
         var debounceJob: Job? = null
@@ -101,6 +108,15 @@ class MediaRepositoryImpl @Inject constructor(
                 debounceJob = launch {
                     delay(200L)
                     send(queryAllMedia())
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !inFlightOutgoingFavoriteSync) {
+                    favoriteReconcileJob?.cancel()
+                    favoriteReconcileJob = repositoryScope.launch {
+                        delay(650L)
+                        if (!inFlightOutgoingFavoriteSync && settingsRepository.settings.first().syncFavoritesWithSystem) {
+                            reconcileFavoritesTwoWay(forceFullMerge = false)
+                        }
+                    }
                 }
             }
         }
@@ -256,58 +272,245 @@ class MediaRepositoryImpl @Inject constructor(
 
     override fun isFavorite(mediaId: Long): Flow<Boolean> = favoriteDao.isFavorite(mediaId)
 
+    private data class SystemFavoritesState(
+        val systemFavoriteIds: Set<Long>,
+        val systemNonFavoriteIds: Set<Long>,
+        val uriMap: Map<Long, Uri>
+    )
+
     override suspend fun toggleFavorite(mediaId: Long): Boolean = withContext(Dispatchers.IO) {
         val isCurrentlyFav = favoriteDao.isFavoriteSync(mediaId)
-        val newState = if (isCurrentlyFav) {
-            favoriteDao.deleteFavorite(mediaId)
-            false
-        } else {
-            favoriteDao.insertFavorite(FavoriteItemEntity(mediaId = mediaId))
-            true
-        }
-        if (settingsRepository.settings.first().syncFavoritesWithSystem) {
-            mirrorFavoriteToMediaStore(listOf(mediaId), newState)
-        }
-        newState
+        toggleFavoriteAndSync(mediaId)
+        !isCurrentlyFav
     }
 
     override suspend fun setFavorites(mediaIds: List<Long>, isFavorite: Boolean) = withContext(Dispatchers.IO) {
-        if (isFavorite) {
-            favoriteDao.insertFavorites(mediaIds.map { FavoriteItemEntity(it) })
-        } else {
-            favoriteDao.deleteFavorites(mediaIds)
-        }
-        if (settingsRepository.settings.first().syncFavoritesWithSystem) {
-            mirrorFavoriteToMediaStore(mediaIds, isFavorite)
+        setFavoritesAndSync(mediaIds, isFavorite)
+        Unit
+    }
+
+    override suspend fun toggleFavoriteAndSync(mediaId: Long): FavoriteSyncResult = withContext(Dispatchers.IO) {
+        val targetFav = !favoriteDao.isFavoriteSync(mediaId)
+        setFavoritesAndSync(listOf(mediaId), targetFav)
+    }
+
+    override suspend fun setFavoritesAndSync(
+        mediaIds: List<Long>,
+        isFavorite: Boolean
+    ): FavoriteSyncResult = withContext(Dispatchers.IO) {
+        if (mediaIds.isEmpty()) return@withContext FavoriteSyncResult.Synced()
+        favoriteSyncMutex.withLock {
+            inFlightOutgoingFavoriteSync = true
+            try {
+                if (isFavorite) {
+                    favoriteDao.insertFavorites(mediaIds.map { FavoriteItemEntity(it) })
+                } else {
+                    favoriteDao.deleteFavorites(mediaIds)
+                }
+
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    return@withLock FavoriteSyncResult.UnsupportedOrDisabled("Requires Android 11+")
+                }
+                val settings = settingsRepository.settings.first()
+                if (!settings.syncFavoritesWithSystem) {
+                    return@withLock FavoriteSyncResult.UnsupportedOrDisabled("System favorite sync is disabled")
+                }
+
+                val state = querySystemFavoritesState()
+                val idsNeedingUpdate = mediaIds.distinct().filter { id ->
+                    if (isFavorite) id !in state.systemFavoriteIds else id in state.systemFavoriteIds
+                }
+                if (idsNeedingUpdate.isEmpty()) {
+                    return@withLock FavoriteSyncResult.Synced()
+                }
+
+                val urisToUpdate = mutableListOf<Pair<Long, Uri>>()
+                var skippedMissing = 0
+                for (id in idsNeedingUpdate) {
+                    val uri = state.uriMap[id]
+                    if (uri != null) {
+                        urisToUpdate.add(id to uri)
+                    } else {
+                        skippedMissing++
+                    }
+                }
+                if (urisToUpdate.isEmpty()) {
+                    return@withLock FavoriteSyncResult.Synced(skippedMissing = skippedMissing)
+                }
+
+                val (pushedIds, remainingUris) = pushFavoritesToSystem(urisToUpdate, isFavorite)
+                if (pushedIds.isNotEmpty()) {
+                    val updatedSnapshot = if (isFavorite) {
+                        settings.lastSyncedSystemFavoriteIds + pushedIds
+                    } else {
+                        settings.lastSyncedSystemFavoriteIds - pushedIds
+                    }
+                    settingsRepository.setLastSyncedSystemFavoriteIds(updatedSnapshot)
+                }
+
+                if (remainingUris.isNotEmpty()) {
+                    val chunk = remainingUris.take(100)
+                    return@withLock try {
+                        val intentSender = MediaStore.createFavoriteRequest(
+                            context.contentResolver,
+                            chunk,
+                            isFavorite
+                        ).intentSender
+                        FavoriteSyncResult.NeedsUserConsent(
+                            intentSender = intentSender,
+                            targetUris = chunk,
+                            isFavorite = isFavorite
+                        )
+                    } catch (e: Exception) {
+                        FavoriteSyncResult.Failed(e.message ?: "Failed to request system favorite permission")
+                    }
+                }
+
+                FavoriteSyncResult.Synced(
+                    pushedToSystem = pushedIds.size,
+                    skippedMissing = skippedMissing
+                )
+            } catch (e: Exception) {
+                FavoriteSyncResult.Failed(e.message ?: "Failed to sync favorite")
+            } finally {
+                inFlightOutgoingFavoriteSync = false
+            }
         }
     }
 
-    override suspend fun syncFavoritesWithSystemNow(): Result<Int> = withContext(Dispatchers.IO) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            return@withContext Result.failure(
-                UnsupportedOperationException("System favorite sync requires Android 11+")
-            )
+    override suspend fun onSystemFavoriteConsentResult(
+        targetUris: List<Uri>,
+        isFavorite: Boolean,
+        granted: Boolean
+    ) {
+        if (!granted || targetUris.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            favoriteSyncMutex.withLock {
+                val ids = targetUris.mapNotNull { uri ->
+                    try {
+                        ContentUris.parseId(uri)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }.toSet()
+                if (ids.isNotEmpty()) {
+                    val current = settingsRepository.settings.first().lastSyncedSystemFavoriteIds
+                    val updated = if (isFavorite) current + ids else current - ids
+                    settingsRepository.setLastSyncedSystemFavoriteIds(updated)
+                }
+            }
         }
-        try {
-            val systemFavIds = querySystemFavoriteIds()
-            val roomFavIds = favoriteDao.getAllFavoriteIds().first().toSet()
+    }
 
-            // 1. Pull system IS_FAVORITE = 1 into Room
-            val toAddToRoom = systemFavIds - roomFavIds
-            if (toAddToRoom.isNotEmpty()) {
-                favoriteDao.insertFavorites(toAddToRoom.map { FavoriteItemEntity(it) })
+    override suspend fun reconcileFavoritesTwoWay(forceFullMerge: Boolean): FavoriteSyncResult =
+        withContext(Dispatchers.IO) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                return@withContext FavoriteSyncResult.UnsupportedOrDisabled("Requires Android 11+")
             }
+            favoriteSyncMutex.withLock {
+                try {
+                    val settings = settingsRepository.settings.first()
+                    if (!settings.syncFavoritesWithSystem) {
+                        return@withContext FavoriteSyncResult.UnsupportedOrDisabled("System favorite sync is disabled")
+                    }
 
-            // 2. Push Room favorites to MediaStore IS_FAVORITE = 1 (when silent write is permitted)
-            val toPushToSystem = roomFavIds - systemFavIds
-            var pushedCount = 0
-            if (toPushToSystem.isNotEmpty()) {
-                pushedCount = mirrorFavoriteToMediaStore(toPushToSystem.toList(), true)
+                    val state = querySystemFavoritesState()
+
+                    if (!settings.hasCompletedInitialFavoriteMerge || forceFullMerge) {
+                        val appIds = favoriteDao.getAllFavoriteIdsSync().toSet()
+                        val sysIds = state.systemFavoriteIds
+
+                        // Pull Samsung -> App
+                        val toInsertInApp = sysIds - appIds
+                        if (toInsertInApp.isNotEmpty()) {
+                            favoriteDao.insertFavorites(toInsertInApp.map { FavoriteItemEntity(it) })
+                        }
+
+                        // Push App -> Samsung
+                        val missingFromSys = appIds - sysIds
+                        val urisToPush = mutableListOf<Pair<Long, Uri>>()
+                        var skippedMissing = 0
+                        for (id in missingFromSys) {
+                            val uri = state.uriMap[id]
+                            if (uri != null) {
+                                urisToPush.add(id to uri)
+                            } else {
+                                skippedMissing++
+                            }
+                        }
+
+                        inFlightOutgoingFavoriteSync = true
+                        val (pushedIds, remainingUris) = try {
+                            pushFavoritesToSystem(urisToPush, true)
+                        } finally {
+                            inFlightOutgoingFavoriteSync = false
+                        }
+
+                        // Critical snapshot rule: only record IDs actually confirmed IS_FAVORITE == 1
+                        val confirmedSysIds = sysIds + pushedIds
+                        settingsRepository.setLastSyncedSystemFavoriteIds(confirmedSysIds)
+                        settingsRepository.setHasCompletedInitialFavoriteMerge(true)
+
+                        if (remainingUris.isNotEmpty()) {
+                            val chunk = remainingUris.take(100)
+                            return@withContext try {
+                                val intentSender = MediaStore.createFavoriteRequest(
+                                    context.contentResolver,
+                                    chunk,
+                                    true
+                                ).intentSender
+                                FavoriteSyncResult.NeedsUserConsent(
+                                    intentSender = intentSender,
+                                    targetUris = chunk,
+                                    isFavorite = true
+                                )
+                            } catch (e: Exception) {
+                                FavoriteSyncResult.Failed(e.message ?: "Failed to request system favorite permission")
+                            }
+                        }
+
+                        return@withContext FavoriteSyncResult.Synced(
+                            pushedToSystem = pushedIds.size,
+                            pulledFromSystem = toInsertInApp.size,
+                            skippedMissing = skippedMissing
+                        )
+                    }
+
+                    // Ongoing Incoming Sync: Samsung / Built-in Gallery -> App
+                    val prevSysIds = settings.lastSyncedSystemFavoriteIds
+                    val currentSysIds = state.systemFavoriteIds
+                    val appIds = favoriteDao.getAllFavoriteIdsSync().toSet()
+
+                    val addedInSystem = (currentSysIds - prevSysIds) - appIds
+                    if (addedInSystem.isNotEmpty()) {
+                        favoriteDao.insertFavorites(addedInSystem.map { FavoriteItemEntity(it) })
+                    }
+
+                    val removedInSystem = (prevSysIds - currentSysIds)
+                        .intersect(state.systemNonFavoriteIds)
+                        .intersect(appIds)
+                    if (removedInSystem.isNotEmpty()) {
+                        favoriteDao.deleteFavorites(removedInSystem.toList())
+                    }
+
+                    settingsRepository.setLastSyncedSystemFavoriteIds(currentSysIds)
+
+                    FavoriteSyncResult.Synced(
+                        pulledFromSystem = addedInSystem.size,
+                        removedFromApp = removedInSystem.size
+                    )
+                } catch (e: Exception) {
+                    FavoriteSyncResult.Failed(e.message ?: "Failed to reconcile favorites")
+                }
             }
+        }
 
-            Result.success(toAddToRoom.size + pushedCount)
-        } catch (e: Exception) {
-            Result.failure(e)
+    override suspend fun syncFavoritesWithSystemNow(): Result<Int> = withContext(Dispatchers.IO) {
+        when (val res = reconcileFavoritesTwoWay(forceFullMerge = true)) {
+            is FavoriteSyncResult.Synced -> Result.success(res.pushedToSystem + res.pulledFromSystem)
+            is FavoriteSyncResult.NeedsUserConsent -> Result.success(0)
+            is FavoriteSyncResult.UnsupportedOrDisabled -> Result.failure(UnsupportedOperationException(res.reason))
+            is FavoriteSyncResult.Failed -> Result.failure(IllegalStateException(res.message))
         }
     }
 
@@ -321,19 +524,48 @@ class MediaRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun querySystemFavoriteIds(): Set<Long> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptySet()
-        val ids = HashSet<Long>()
-        val projection = arrayOf(MediaStore.MediaColumns._ID)
-        val selection = "${MediaStore.MediaColumns.IS_FAVORITE} = 1"
+    private suspend fun querySystemFavoritesState(): SystemFavoritesState {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return SystemFavoritesState(emptySet(), emptySet(), emptyMap())
+        }
+        val favIds = HashSet<Long>()
+        val nonFavIds = HashSet<Long>()
+        val uriMap = HashMap<Long, Uri>()
+
+        val excludedNames = try {
+            (vaultDao.getAllOriginalNames() + recycleBinDao.observeAllDeletedNames().first()).toHashSet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+        val hiddenIds = hiddenMediaIdsFlow.value
+
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.IS_FAVORITE
+        )
+        val selection = "(${MediaStore.MediaColumns.IS_PENDING} IS NULL OR ${MediaStore.MediaColumns.IS_PENDING} = 0) AND " +
+            "(${MediaStore.MediaColumns.IS_TRASHED} IS NULL OR ${MediaStore.MediaColumns.IS_TRASHED} = 0)"
 
         fun queryCollection(collection: Uri) {
             try {
                 context.contentResolver.query(collection, projection, selection, null, null)?.use { cursor ->
                     val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
-                    if (idCol >= 0) {
+                    val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val favCol = cursor.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE)
+                    if (idCol >= 0 && favCol >= 0) {
                         while (cursor.moveToNext()) {
-                            ids.add(cursor.getLong(idCol))
+                            val id = cursor.getLong(idCol)
+                            if (id in hiddenIds) continue
+                            val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                            if (name in excludedNames) continue
+                            val uri = ContentUris.withAppendedId(collection, id)
+                            uriMap[id] = uri
+                            if (cursor.getInt(favCol) == 1) {
+                                favIds.add(id)
+                            } else {
+                                nonFavIds.add(id)
+                            }
                         }
                     }
                 }
@@ -343,30 +575,44 @@ class MediaRepositoryImpl @Inject constructor(
 
         queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
         queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
-        return ids
+        return SystemFavoritesState(favIds, nonFavIds, uriMap)
     }
 
-    private fun mirrorFavoriteToMediaStore(mediaIds: List<Long>, isFavorite: Boolean): Int {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || mediaIds.isEmpty()) return 0
-        if (!canWriteMediaStoreSilently()) return 0
-        var updated = 0
+    private fun pushFavoritesToSystem(
+        items: List<Pair<Long, Uri>>,
+        isFavorite: Boolean
+    ): Pair<Set<Long>, List<Uri>> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || items.isEmpty()) {
+            return emptySet<Long>() to emptyList()
+        }
+        val pushedIds = HashSet<Long>()
+        val remainingUris = mutableListOf<Uri>()
+        val canSilent = canWriteMediaStoreSilently()
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.IS_FAVORITE, if (isFavorite) 1 else 0)
         }
-        for (id in mediaIds) {
-            val imgUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-            val vidUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+
+        for ((id, uri) in items) {
+            if (!canSilent) {
+                remainingUris.add(uri)
+                continue
+            }
             val rows = try {
-                val r = context.contentResolver.update(imgUri, values, null, null)
-                if (r > 0) r else context.contentResolver.update(vidUri, values, null, null)
+                context.contentResolver.update(uri, values, null, null)
+            } catch (_: RecoverableSecurityException) {
+                0
             } catch (_: SecurityException) {
                 0
             } catch (_: Exception) {
                 0
             }
-            if (rows > 0) updated++
+            if (rows > 0) {
+                pushedIds.add(id)
+            } else {
+                remainingUris.add(uri)
+            }
         }
-        return updated
+        return pushedIds to remainingUris
     }
 
     // ── Custom Albums ───────────────────────────────────────────────────────

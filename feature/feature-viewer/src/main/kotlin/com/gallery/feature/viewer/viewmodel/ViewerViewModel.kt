@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.gallery.core.data.repository.MediaRepositoryImpl
 import com.gallery.core.domain.model.Album
+import com.gallery.core.domain.model.FavoriteSyncResult
 import com.gallery.core.domain.model.MediaItem
 import com.gallery.core.domain.model.MoveAlbumResult
 import com.gallery.core.domain.model.PendingVaultItem
@@ -64,7 +65,10 @@ data class ViewerUiState(
     val itemMovedToVault: Boolean = false,
     val itemDeleted: Boolean = false,
     val itemMovedOut: Boolean = false,
-    val isSettingWallpaper: Boolean = false
+    val isSettingWallpaper: Boolean = false,
+    val pendingFavoriteIntentSender: IntentSender? = null,
+    val pendingFavoriteUris: List<Uri> = emptyList(),
+    val pendingFavoriteState: Boolean = false
 )
 
 @HiltViewModel
@@ -162,7 +166,35 @@ class ViewerViewModel @Inject constructor(
 
     fun toggleFavorite(item: MediaItem) {
         viewModelScope.launch {
-            toggleFavoriteUseCase(item.id)
+            when (val res = toggleFavoriteUseCase.toggleAndSync(item.id)) {
+                is FavoriteSyncResult.NeedsUserConsent -> {
+                    _uiState.update {
+                        it.copy(
+                            pendingFavoriteIntentSender = res.intentSender,
+                            pendingFavoriteUris = res.targetUris,
+                            pendingFavoriteState = res.isFavorite
+                        )
+                    }
+                }
+                is FavoriteSyncResult.Failed -> {
+                    _uiState.update { it.copy(infoMessage = res.message) }
+                }
+                else -> {}
+            }
+        }
+    }
+
+    fun onFavoriteConsentResult(granted: Boolean) {
+        val uris = _uiState.value.pendingFavoriteUris
+        val targetState = _uiState.value.pendingFavoriteState
+        _uiState.update {
+            it.copy(
+                pendingFavoriteIntentSender = null,
+                pendingFavoriteUris = emptyList()
+            )
+        }
+        viewModelScope.launch {
+            toggleFavoriteUseCase.onConsentResult(uris, targetState, granted)
         }
     }
 

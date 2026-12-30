@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -101,6 +102,18 @@ fun GalleryScreen(
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val duplicateScanState by viewModel.duplicateScanState.collectAsStateWithLifecycle()
 
+    val favoriteConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onFavoriteConsentResult(result.resultCode == android.app.Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(uiState.pendingFavoriteIntentSender) {
+        uiState.pendingFavoriteIntentSender?.let { sender ->
+            favoriteConsentLauncher.launch(IntentSenderRequest.Builder(sender).build())
+        }
+    }
+
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val pagerState = rememberPagerState(
@@ -183,7 +196,7 @@ fun GalleryScreen(
             onClearPendingDeleteIntent = viewModel::clearPendingVaultDeleteIntent,
             showDirectTransferPermissionDialog = uiState.showDirectTransferPermissionDialog,
             onDismissDirectTransferDialog = viewModel::dismissDirectTransferPermissionDialog,
-            onToggleFavoritesForSelected = { viewModel.toggleFavoritesForSelected() },
+            onToggleFavoritesForSelected = { items -> viewModel.toggleFavoritesForItems(items) },
             onAddSelectedToCustomAlbum = { targetAlbumId, _ -> viewModel.addSelectedToCustomAlbum(targetAlbumId) },
             onCreateAndAddSelectedToCustomAlbum = { name, _ -> viewModel.createAndAddSelectedToCustomAlbum(name) },
             onRemoveSelectedFromAlbum = { albumId, items -> viewModel.removeSelectedFromCustomAlbum(albumId, items) },

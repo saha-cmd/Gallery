@@ -11,6 +11,9 @@ interface FavoriteDao {
     @Query("SELECT mediaId FROM favorite_items ORDER BY addedAt DESC")
     fun getAllFavoriteIds(): Flow<List<Long>>
 
+    @Query("SELECT mediaId FROM favorite_items ORDER BY addedAt DESC")
+    suspend fun getAllFavoriteIdsSync(): List<Long>
+
     @Query("SELECT EXISTS(SELECT 1 FROM favorite_items WHERE mediaId = :mediaId)")
     fun isFavorite(mediaId: Long): Flow<Boolean>
 

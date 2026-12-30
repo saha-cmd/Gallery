@@ -72,6 +72,8 @@ fun SettingsScreen(
     val mergeAlbums by viewModel.mergeAlbums.collectAsStateWithLifecycle()
     val syncFavoritesWithSystem by viewModel.syncFavoritesWithSystem.collectAsStateWithLifecycle()
     val favoriteSyncMessage by viewModel.favoriteSyncMessage.collectAsStateWithLifecycle()
+    val pendingFavoriteIntentSender by viewModel.pendingFavoriteIntentSender.collectAsStateWithLifecycle()
+    val canManageMedia by viewModel.canManageMedia.collectAsStateWithLifecycle()
     val selectEssentialAlbums by viewModel.selectEssentialAlbums.collectAsStateWithLifecycle()
     val essentialAlbumNames by viewModel.essentialAlbumNames.collectAsStateWithLifecycle()
     val deviceAlbums by viewModel.deviceAlbums.collectAsStateWithLifecycle()
@@ -107,6 +109,20 @@ fun SettingsScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scrollState = rememberScrollState()
+
+    val favoriteConsentLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onFavoriteConsentResult(result.resultCode == android.app.Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(pendingFavoriteIntentSender) {
+        pendingFavoriteIntentSender?.let { sender ->
+            favoriteConsentLauncher.launch(
+                androidx.activity.result.IntentSenderRequest.Builder(sender).build()
+            )
+        }
+    }
 
     // Refresh storage permissions when returning from system settings
     DisposableEffect(lifecycleOwner) {
@@ -432,7 +448,7 @@ fun SettingsScreen(
 
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Sync Favorites with System",
+                                    text = "Sync Favorites with Built-in Gallery",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onSurface
@@ -440,7 +456,7 @@ fun SettingsScreen(
                                 Spacer(Modifier.height(4.dp))
                                 Text(
                                     text = if (isApi30Plus)
-                                        "Two-way sync starred items with MediaStore so other apps see your Favorites too"
+                                        "Two-way sync starred items with MediaStore so Samsung Gallery & WhatsApp see your Favorites"
                                     else
                                         "Requires Android 11+ (API 30+) to sync IS_FAVORITE with MediaStore",
                                     style = MaterialTheme.typography.bodySmall,
@@ -470,7 +486,37 @@ fun SettingsScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(8.dp))
-                                Text("Sync Now")
+                                Text("Sync Both Ways Now")
+                            }
+
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !canManageMedia) {
+                                OutlinedButton(
+                                    onClick = {
+                                        try {
+                                            val intent = Intent(Settings.ACTION_REQUEST_MANAGE_MEDIA).apply {
+                                                data = Uri.parse("package:${context.packageName}")
+                                            }
+                                            context.startActivity(intent)
+                                        } catch (_: Exception) {
+                                            try {
+                                                val fallback = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                                    data = Uri.parse("package:${context.packageName}")
+                                                }
+                                                context.startActivity(fallback)
+                                            } catch (_: Exception) {}
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Security,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Enable Silent Sync (Media Management)")
+                                }
                             }
                         }
                     }

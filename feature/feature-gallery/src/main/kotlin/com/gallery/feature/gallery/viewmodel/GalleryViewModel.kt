@@ -16,6 +16,7 @@ import com.gallery.core.domain.model.DuplicateAnalysisResult
 import com.gallery.core.domain.model.DuplicateCandidate
 import com.gallery.core.domain.model.DuplicateGroup
 import com.gallery.core.domain.model.DuplicateGroupType
+import com.gallery.core.domain.model.FavoriteSyncResult
 import com.gallery.core.domain.model.MediaItem
 import com.gallery.core.domain.model.MoveAlbumResult
 import com.gallery.core.domain.model.PendingVaultItem
@@ -139,7 +140,10 @@ data class GalleryUiState(
     val pendingTargetAlbum: Album? = null,
     val pendingNewAlbumName: String? = null,
     val pendingSourceAlbumId: Long? = null,
-    val isSettingWallpaper: Boolean = false
+    val isSettingWallpaper: Boolean = false,
+    val pendingFavoriteIntentSender: IntentSender? = null,
+    val pendingFavoriteUris: List<Uri> = emptyList(),
+    val pendingFavoriteState: Boolean = false
 ) {
     val isSelectionMode: Boolean
         get() = selectedItemIds.isNotEmpty()
@@ -480,23 +484,68 @@ class GalleryViewModel @Inject constructor(
     fun toggleFavoritesForSelected() {
         val selected = _uiState.value.selectedItems
         if (selected.isEmpty()) return
+        toggleFavoritesForItems(selected)
+    }
 
-        val allFav = selected.all { it.isFavorite }
+    fun toggleFavoritesForItems(items: List<MediaItem>) {
+        if (items.isEmpty()) return
+        val allFav = items.all { it.isFavorite }
         val targetFav = !allFav
         viewModelScope.launch {
-            toggleFavoriteUseCase.setFavorites(selected.map { it.id }, targetFav)
+            val res = toggleFavoriteUseCase.setFavoritesAndSync(items.map { it.id }, targetFav)
             _uiState.update { current ->
-                current.copy(
-                    selectedItemIds = emptySet(),
-                    error = if (targetFav) "Added ${selected.size} item(s) to Favorites" else "Removed ${selected.size} item(s) from Favorites"
-                )
+                when (res) {
+                    is FavoriteSyncResult.NeedsUserConsent -> current.copy(
+                        selectedItemIds = emptySet(),
+                        pendingFavoriteIntentSender = res.intentSender,
+                        pendingFavoriteUris = res.targetUris,
+                        pendingFavoriteState = res.isFavorite,
+                        error = if (targetFav) "Added ${items.size} item(s) to Favorites" else "Removed ${items.size} item(s) from Favorites"
+                    )
+                    is FavoriteSyncResult.Failed -> current.copy(
+                        selectedItemIds = emptySet(),
+                        error = res.message
+                    )
+                    else -> current.copy(
+                        selectedItemIds = emptySet(),
+                        error = if (targetFav) "Added ${items.size} item(s) to Favorites" else "Removed ${items.size} item(s) from Favorites"
+                    )
+                }
             }
         }
     }
 
     fun toggleFavorite(item: MediaItem) {
         viewModelScope.launch {
-            toggleFavoriteUseCase(item.id)
+            when (val res = toggleFavoriteUseCase.toggleAndSync(item.id)) {
+                is FavoriteSyncResult.NeedsUserConsent -> {
+                    _uiState.update {
+                        it.copy(
+                            pendingFavoriteIntentSender = res.intentSender,
+                            pendingFavoriteUris = res.targetUris,
+                            pendingFavoriteState = res.isFavorite
+                        )
+                    }
+                }
+                is FavoriteSyncResult.Failed -> {
+                    _uiState.update { it.copy(error = res.message) }
+                }
+                else -> {}
+            }
+        }
+    }
+
+    fun onFavoriteConsentResult(granted: Boolean) {
+        val uris = _uiState.value.pendingFavoriteUris
+        val targetState = _uiState.value.pendingFavoriteState
+        _uiState.update {
+            it.copy(
+                pendingFavoriteIntentSender = null,
+                pendingFavoriteUris = emptyList()
+            )
+        }
+        viewModelScope.launch {
+            toggleFavoriteUseCase.onConsentResult(uris, targetState, granted)
         }
     }
 

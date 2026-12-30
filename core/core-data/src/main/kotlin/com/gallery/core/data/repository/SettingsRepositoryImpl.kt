@@ -37,6 +37,8 @@ class SettingsRepositoryImpl @Inject constructor(
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val MERGE_ALBUMS = booleanPreferencesKey("merge_albums")
         val SYNC_FAVORITES_WITH_SYSTEM = booleanPreferencesKey("sync_favorites_with_system")
+        val HAS_COMPLETED_INITIAL_FAVORITE_MERGE = booleanPreferencesKey("has_completed_initial_favorite_merge")
+        val LAST_SYNCED_SYSTEM_FAVORITE_IDS = stringSetPreferencesKey("last_synced_system_favorite_ids")
         val SELECT_ESSENTIAL_ALBUMS = booleanPreferencesKey("select_essential_albums")
         val ESSENTIAL_ALBUM_NAMES = stringSetPreferencesKey("essential_album_names")
         val LAST_UPDATE_CHECK_MILLIS = longPreferencesKey("last_update_check_millis")
@@ -58,7 +60,11 @@ class SettingsRepositoryImpl @Inject constructor(
                 selectEssentialAlbums = preferences[PreferencesKeys.SELECT_ESSENTIAL_ALBUMS] ?: false,
                 essentialAlbumNames = preferences[PreferencesKeys.ESSENTIAL_ALBUM_NAMES] ?: emptySet(),
                 mergeAlbums = preferences[PreferencesKeys.MERGE_ALBUMS] ?: false,
-                syncFavoritesWithSystem = preferences[PreferencesKeys.SYNC_FAVORITES_WITH_SYSTEM] ?: false,
+                syncFavoritesWithSystem = preferences[PreferencesKeys.SYNC_FAVORITES_WITH_SYSTEM] ?: true,
+                hasCompletedInitialFavoriteMerge = preferences[PreferencesKeys.HAS_COMPLETED_INITIAL_FAVORITE_MERGE] ?: false,
+                lastSyncedSystemFavoriteIds = (preferences[PreferencesKeys.LAST_SYNCED_SYSTEM_FAVORITE_IDS] ?: emptySet())
+                    .mapNotNull { it.toLongOrNull() }
+                    .toSet(),
                 lastUpdateCheckMillis = preferences[PreferencesKeys.LAST_UPDATE_CHECK_MILLIS] ?: 0L,
                 skippedVersionCode = preferences[PreferencesKeys.SKIPPED_VERSION_CODE] ?: 0L,
                 skippedVersionName = preferences[PreferencesKeys.SKIPPED_VERSION_NAME] ?: "",
@@ -153,6 +159,18 @@ class SettingsRepositoryImpl @Inject constructor(
     override suspend fun setSyncFavoritesWithSystem(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.SYNC_FAVORITES_WITH_SYSTEM] = enabled
+        }
+    }
+
+    override suspend fun setHasCompletedInitialFavoriteMerge(completed: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.HAS_COMPLETED_INITIAL_FAVORITE_MERGE] = completed
+        }
+    }
+
+    override suspend fun setLastSyncedSystemFavoriteIds(ids: Set<Long>) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.LAST_SYNCED_SYSTEM_FAVORITE_IDS] = ids.map { it.toString() }.toSet()
         }
     }
 
